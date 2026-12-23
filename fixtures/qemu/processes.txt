@@ -1,0 +1,2 @@
+# standalone qemu cmdlines
+/usr/bin/qemu-system-x86_64 -name raw-vm,process=qemu:raw-vm -m 1024 -smp 2 -netdev user,id=n0,hostfwd=tcp::8081-:80 -drive file=/tmp/raw-vm.qcow2,if=virtio

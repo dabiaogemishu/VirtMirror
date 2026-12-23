@@ -1,0 +1,68 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    name: Release binaries (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88.0"
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install aarch64 cross linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Build master + agent (amd64)
+        run: cargo build --release -p virtmirror-master -p virtmirror-agent
+
+      - name: Build agent (arm64)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release -p virtmirror-agent --target aarch64-unknown-linux-gnu
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Frontend build
+        working-directory: web
+        run: npm ci && npm run build
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist/bin dist/web
+          cp target/release/virtmirror-master dist/bin/
+          cp target/release/virtmirror-agent dist/bin/virtmirror-agent
+          cp target/release/virtmirror-agent dist/bin/virtmirror-agent-amd64
+          cp target/aarch64-unknown-linux-gnu/release/virtmirror-agent dist/bin/virtmirror-agent-arm64
+          cp -a web/dist/. dist/web/
+          (cd dist/bin && sha256sum virtmirror-master virtmirror-agent virtmirror-agent-amd64 virtmirror-agent-arm64 > ../SHA256SUMS.txt)
+          ls -lah dist/bin
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtmirror-linux
+          path: |
+            dist/bin/
+            dist/web/
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30

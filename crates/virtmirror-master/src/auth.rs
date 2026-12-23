@@ -1,0 +1,176 @@
+use anyhow::{anyhow, Result};
+use axum::http::HeaderMap;
+use chrono::{Duration, Utc};
+use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use serde::{Deserialize, Serialize};
+use virtmirror_common::{
+    check_timestamp_skew, hmac_verify, sha256_hex, signing_string, CryptoError,
+};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Claims {
+    pub sub: String,
+    pub exp: i64,
+    pub iat: i64,
+}
+
+pub fn issue_jwt(username: &str, secret: &str, ttl_hours: i64) -> Result<String> {
+    let now = Utc::now();
+    let claims = Claims {
+        sub: username.to_string(),
+        iat: now.timestamp(),
+        exp: (now + Duration::hours(ttl_hours)).timestamp(),
+    };
+    Ok(encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )?)
+}
+
+pub fn verify_jwt(token: &str, secret: &str) -> Result<Claims> {
+    let data = decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &Validation::default(),
+    )?;
+    Ok(data.claims)
+}
+
+pub fn bearer_user(headers: &HeaderMap, secret: &str) -> Result<String> {
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| anyhow!("缺少 Authorization"))?;
+    let token = auth
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| anyhow!("Authorization 格式错误"))?;
+    let claims = verify_jwt(token, secret)?;
+    Ok(claims.sub)
+}
+
+pub struct AgentAuth {
+    pub agent_id: String,
+    pub timestamp: i64,
+    pub nonce: String,
+}
+
+pub fn verify_agent_request(
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    secret_hash_stored: &str,
+    raw_secret_candidate: Option<&str>,
+    max_skew: i64,
+) -> Result<AgentAuth, AuthError> {
+    let agent_id = header_str(headers, virtmirror_common::headers::AGENT_ID)?;
+    let timestamp: i64 = header_str(headers, virtmirror_common::headers::TIMESTAMP)?
+        .parse()
+        .map_err(|_| AuthError::BadHeader("timestamp".into()))?;
+    let nonce = header_str(headers, virtmirror_common::headers::NONCE)?;
+    let signature = header_str(headers, virtmirror_common::headers::SIGNATURE)?;
+
+    check_timestamp_skew(Utc::now().timestamp(), timestamp, max_skew).map_err(|e| match e {
+        CryptoError::TimestampSkew => AuthError::Skew,
+        _ => AuthError::BadSignature,
+    })?;
+
+    // Agents store the raw secret; we store sha256(secret). Reconstruct verification
+    // by hashing candidate... but agent signs with raw secret. So we need the raw secret
+    // at verify time OR store raw (encrypted). For v0.1 we store sha256 and also keep
+    // a derived approach: agent sends secret only at enroll; afterwards master looks up
+    // sha256(secret) and verifies by having agent sign with secret, and we compare
+    // sha256 of a recovered approach.
+    //
+    // Practical approach for v0.1: store the secret hashed, but verification uses
+    // HMAC with the raw secret which only the agent has. Master must store the raw
+    // secret (or an HMAC key derived at enroll). We'll store secret_hash for display
+    // revocation checks, and also store secret in a separate column...
+    // Simpler: treat secret_hash field as the actual shared HMAC key hex (the raw secret).
+    // Naming: we keep calling it secret; hashing is for enroll tokens only.
+    let _ = secret_hash_stored;
+    let secret = raw_secret_candidate
+        .ok_or(AuthError::UnknownAgent)?
+        .as_bytes();
+
+    let msg = signing_string(method, path, timestamp, nonce, body);
+    hmac_verify(secret, &msg, signature).map_err(|_| AuthError::BadSignature)?;
+
+    Ok(AgentAuth {
+        agent_id: agent_id.to_string(),
+        timestamp,
+        nonce: nonce.to_string(),
+    })
+}
+
+/// Verify using the stored shared secret (we store the secret itself hex-encoded as secret_hash field for v0.1;
+/// enroll token is the one that is hashed).
+pub fn verify_agent_hmac(
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    shared_secret: &str,
+    max_skew: i64,
+) -> Result<AgentAuth, AuthError> {
+    let agent_id = header_str(headers, virtmirror_common::headers::AGENT_ID)?;
+    let timestamp: i64 = header_str(headers, virtmirror_common::headers::TIMESTAMP)?
+        .parse()
+        .map_err(|_| AuthError::BadHeader("timestamp".into()))?;
+    let nonce = header_str(headers, virtmirror_common::headers::NONCE)?;
+    let signature = header_str(headers, virtmirror_common::headers::SIGNATURE)?;
+
+    check_timestamp_skew(Utc::now().timestamp(), timestamp, max_skew)
+        .map_err(|_| AuthError::Skew)?;
+    let msg = signing_string(method, path, timestamp, nonce, body);
+    hmac_verify(shared_secret.as_bytes(), &msg, signature).map_err(|_| AuthError::BadSignature)?;
+    Ok(AgentAuth {
+        agent_id: agent_id.to_string(),
+        timestamp,
+        nonce: nonce.to_string(),
+    })
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, AuthError> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| AuthError::BadHeader(name.to_string()))
+}
+
+#[derive(Debug)]
+pub enum AuthError {
+    BadHeader(String),
+    BadSignature,
+    Skew,
+    UnknownAgent,
+    NonceReuse,
+}
+
+impl AuthError {
+    pub fn status(&self) -> axum::http::StatusCode {
+        use axum::http::StatusCode;
+        match self {
+            Self::BadHeader(_)
+            | Self::BadSignature
+            | Self::UnknownAgent
+            | Self::Skew
+            | Self::NonceReuse => StatusCode::UNAUTHORIZED,
+        }
+    }
+
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::BadHeader(_) => "缺少或错误的认证头",
+            Self::BadSignature => "签名无效",
+            Self::Skew => "时钟偏差过大",
+            Self::UnknownAgent => "未知或已吊销的 Agent",
+            Self::NonceReuse => "nonce 重用",
+        }
+    }
+}
+
+pub fn hash_secret(secret: &str) -> String {
+    sha256_hex(secret.as_bytes())
+}

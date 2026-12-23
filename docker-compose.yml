@@ -1,0 +1,30 @@
+# VirtMirror 主控 — 仅支持 Docker Compose 部署
+# 用法：由 install.sh 生成 .env 后执行 docker compose up -d
+# 数据目录 ./data 可整体拷贝以迁移；迁移时一并带走 compose 与 .env
+
+services:
+  virtmirror:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: virtmirror-master:local
+    container_name: virtmirror-master
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      VIRTMIRROR_BIND: "0.0.0.0:8787"
+      VIRTMIRROR_DATA: /var/lib/virtmirror
+      VIRTMIRROR_STATIC: /opt/virtmirror/web
+      VIRTMIRROR_BIN: /opt/virtmirror/bin
+    ports:
+      # 默认只绑本机，由 Nginx 反代对外；如需直连可在 .env 改 VIRTMIRROR_PUBLISH=0.0.0.0:8787:8787
+      - "${VIRTMIRROR_PUBLISH:-127.0.0.1:8787:8787}"
+    volumes:
+      - ./data:/var/lib/virtmirror
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

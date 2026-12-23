@@ -1,0 +1,16 @@
+[
+  {
+    "name": "incusbr0",
+    "type": "bridge",
+    "config": {
+      "ipv4.nat": "true"
+    }
+  },
+  {
+    "name": "lanbr",
+    "type": "bridge",
+    "config": {
+      "ipv4.nat": "false"
+    }
+  }
+]

@@ -1,0 +1,762 @@
+use anyhow::{anyhow, Context, Result};
+use chrono::{Duration, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::sync::Mutex;
+use virtmirror_common::{
+    sha256_hex, AgentCapabilities, ChangeEvent, Finding, GuestRecord, HostSnapshot, Severity,
+};
+
+pub struct Db {
+    pub(crate) conn: Mutex<Connection>,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("open db {}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA temp_store=MEMORY;",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            r#"
+CREATE TABLE IF NOT EXISTS schema_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS admins (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS enroll_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash TEXT NOT NULL UNIQUE,
+  label TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  used_by_agent TEXT
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+  id TEXT PRIMARY KEY,
+  secret_hash TEXT NOT NULL,
+  hostname TEXT NOT NULL,
+  label TEXT,
+  agent_version TEXT,
+  arch TEXT,
+  os TEXT,
+  has_incus INTEGER NOT NULL DEFAULT 0,
+  has_libvirt INTEGER NOT NULL DEFAULT 0,
+  has_qemu INTEGER NOT NULL DEFAULT 0,
+  inventory_hash TEXT,
+  last_seen_at TEXT,
+  enrolled_at TEXT NOT NULL,
+  revoked_at TEXT,
+  last_snapshot_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS nonces (
+  nonce TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  used_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS guests (
+  agent_id TEXT NOT NULL,
+  guest_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  project TEXT,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  autostart INTEGER,
+  config_hash TEXT NOT NULL,
+  capability TEXT NOT NULL,
+  capability_note TEXT,
+  record_json TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  deleted_at TEXT,
+  PRIMARY KEY (agent_id, guest_id)
+);
+
+CREATE TABLE IF NOT EXISTS config_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id TEXT NOT NULL,
+  guest_id TEXT,
+  config_hash TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS findings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id TEXT NOT NULL,
+  guest_id TEXT,
+  guest_name TEXT,
+  rule_key TEXT NOT NULL,
+  rule_version INTEGER NOT NULL,
+  severity TEXT NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  expected TEXT,
+  actual TEXT,
+  detected_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS changes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id TEXT NOT NULL,
+  guest_id TEXT,
+  guest_name TEXT,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  before_hash TEXT,
+  after_hash TEXT,
+  diff_json TEXT,
+  detected_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ingest_batches (
+  batch_id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  body_hash TEXT NOT NULL,
+  persisted_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_guests_agent ON guests(agent_id);
+CREATE INDEX IF NOT EXISTS idx_findings_agent ON findings(agent_id, resolved_at);
+CREATE INDEX IF NOT EXISTS idx_changes_agent ON changes(agent_id, detected_at);
+CREATE INDEX IF NOT EXISTS idx_nonces_used ON nonces(used_at);
+CREATE INDEX IF NOT EXISTS idx_snapshots_agent ON config_snapshots(agent_id, created_at);
+"#,
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_meta(key, value) VALUES('version', '1')",
+            [],
+        )?;
+        crate::ai::migrate_ai(&conn)?;
+        Ok(())
+    }
+
+    pub fn ensure_admin(&self, username: &str, password: &str) -> Result<()> {
+        use argon2::{
+            password_hash::{PasswordHasher, SaltString},
+            Argon2,
+        };
+        let conn = self.conn.lock().unwrap();
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM admins WHERE username=?1",
+                params![username],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Ok(());
+        }
+        let salt = SaltString::generate(&mut rand::thread_rng());
+        let hash = Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map_err(|e| anyhow!("hash password: {e}"))?
+            .to_string();
+        conn.execute(
+            "INSERT INTO admins(username, password_hash, created_at) VALUES(?1,?2,?3)",
+            params![username, hash, Utc::now().to_rfc3339()],
+        )?;
+        tracing::info!("已创建管理员账号 {}", username);
+        Ok(())
+    }
+
+    pub fn verify_admin(&self, username: &str, password: &str) -> Result<bool> {
+        use argon2::{
+            password_hash::{PasswordHash, PasswordVerifier},
+            Argon2,
+        };
+        let conn = self.conn.lock().unwrap();
+        let hash: Option<String> = conn
+            .query_row(
+                "SELECT password_hash FROM admins WHERE username=?1",
+                params![username],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(hash) = hash else {
+            return Ok(false);
+        };
+        let parsed = PasswordHash::new(&hash).map_err(|e| anyhow!("{e}"))?;
+        Ok(Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok())
+    }
+
+    pub fn create_enroll_token(
+        &self,
+        label: Option<&str>,
+        ttl_secs: i64,
+    ) -> Result<(String, String)> {
+        let token = virtmirror_common::random_token(24);
+        let token_hash = sha256_hex(token.as_bytes());
+        let now = Utc::now();
+        let expires = now + Duration::seconds(ttl_secs);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO enroll_tokens(token_hash, label, created_at, expires_at) VALUES(?1,?2,?3,?4)",
+            params![
+                token_hash,
+                label,
+                now.to_rfc3339(),
+                expires.to_rfc3339()
+            ],
+        )?;
+        Ok((token, expires.to_rfc3339()))
+    }
+
+    pub fn consume_enroll_token(&self, token: &str) -> Result<()> {
+        let token_hash = sha256_hex(token.as_bytes());
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(i64, String, Option<String>)> = conn
+            .query_row(
+                "SELECT id, expires_at, used_at FROM enroll_tokens WHERE token_hash=?1",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, expires_at, used_at)) = row else {
+            return Err(anyhow!("登记令牌无效"));
+        };
+        if used_at.is_some() {
+            return Err(anyhow!("登记令牌已使用"));
+        }
+        let expires = chrono::DateTime::parse_from_rfc3339(&expires_at)
+            .map_err(|e| anyhow!("bad expires: {e}"))?
+            .with_timezone(&Utc);
+        if Utc::now() > expires {
+            return Err(anyhow!("登记令牌已过期"));
+        }
+        conn.execute(
+            "UPDATE enroll_tokens SET used_at=?1 WHERE id=?2",
+            params![Utc::now().to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn create_agent(
+        &self,
+        hostname: &str,
+        version: &str,
+        arch: &str,
+        os: &str,
+        caps: &AgentCapabilities,
+    ) -> Result<(String, String)> {
+        let agent_id = format!("agt_{}", uuid::Uuid::new_v4().simple());
+        let secret = virtmirror_common::random_token(32);
+        // v0.1: column secret_hash stores the shared HMAC secret itself (high-entropy).
+        // Enroll tokens remain hashed. Rename in a later migration if needed.
+        let secret_hash = secret.clone();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agents(id, secret_hash, hostname, agent_version, arch, os, has_incus, has_libvirt, has_qemu, enrolled_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                agent_id,
+                secret_hash,
+                hostname,
+                version,
+                arch,
+                os,
+                caps.has_incus as i64,
+                caps.has_libvirt as i64,
+                caps.has_qemu as i64,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok((agent_id, secret))
+    }
+
+    pub fn agent_secret_hash(&self, agent_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT secret_hash, revoked_at FROM agents WHERE id=?1",
+                params![agent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((_, Some(_))) => Ok(None),
+            Some((h, None)) => Ok(Some(h)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn check_and_store_nonce(&self, agent_id: &str, nonce: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT nonce FROM nonces WHERE nonce=?1",
+                params![nonce],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO nonces(nonce, agent_id, used_at) VALUES(?1,?2,?3)",
+            params![nonce, agent_id, Utc::now().to_rfc3339()],
+        )?;
+        // prune old nonces (>1 day)
+        let cutoff = (Utc::now() - Duration::days(1)).to_rfc3339();
+        let _ = conn.execute("DELETE FROM nonces WHERE used_at < ?1", params![cutoff]);
+        Ok(true)
+    }
+
+    pub fn batch_already_persisted(&self, batch_id: &str, body_hash: &str) -> Result<Option<bool>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT body_hash FROM ingest_batches WHERE batch_id=?1",
+                params![batch_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some(h) if h == body_hash => Ok(Some(true)),
+            Some(_) => Err(anyhow!("Batch content changed")),
+        }
+    }
+
+    pub fn mark_batch(&self, batch_id: &str, agent_id: &str, body_hash: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO ingest_batches(batch_id, agent_id, body_hash, persisted_at) VALUES(?1,?2,?3,?4)",
+            params![batch_id, agent_id, body_hash, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn touch_agent_heartbeat(
+        &self,
+        agent_id: &str,
+        hostname: &str,
+        version: &str,
+        inventory_hash: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE agents SET last_seen_at=?1, hostname=?2, agent_version=?3, inventory_hash=?4 WHERE id=?5",
+            params![
+                Utc::now().to_rfc3339(),
+                hostname,
+                version,
+                inventory_hash,
+                agent_id
+            ],
+        )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
+    }
+
+    pub fn apply_snapshot(
+        &self,
+        agent_id: &str,
+        snapshot: &HostSnapshot,
+        findings: &[Finding],
+        changes: &[ChangeEvent],
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let snap_json = serde_json::to_string(snapshot)?;
+
+        tx.execute(
+            "UPDATE agents SET last_seen_at=?1, hostname=?2, agent_version=?3, inventory_hash=?4,
+             has_incus=?5, has_libvirt=?6, has_qemu=?7, last_snapshot_json=?8 WHERE id=?9",
+            params![
+                now,
+                snapshot.hostname,
+                snapshot.agent_version,
+                snapshot.inventory_hash,
+                snapshot.has_incus as i64,
+                snapshot.has_libvirt as i64,
+                snapshot.has_qemu as i64,
+                snap_json,
+                agent_id
+            ],
+        )?;
+
+        // Store host-level config snapshot
+        tx.execute(
+            "INSERT INTO config_snapshots(agent_id, guest_id, config_hash, snapshot_json, created_at) VALUES(?1,NULL,?2,?3,?4)",
+            params![agent_id, snapshot.inventory_hash, snap_json, now],
+        )?;
+
+        let seen_ids: Vec<String> = snapshot.guests.iter().map(|g| g.id.clone()).collect();
+
+        for g in &snapshot.guests {
+            let rec = serde_json::to_string(g)?;
+            let exists: Option<String> = tx
+                .query_row(
+                    "SELECT config_hash FROM guests WHERE agent_id=?1 AND guest_id=?2",
+                    params![agent_id, g.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                tx.execute(
+                    "UPDATE guests SET name=?1, project=?2, kind=?3, status=?4, autostart=?5, config_hash=?6,
+                     capability=?7, capability_note=?8, record_json=?9, last_seen_at=?10, deleted_at=NULL
+                     WHERE agent_id=?11 AND guest_id=?12",
+                    params![
+                        g.name,
+                        g.project,
+                        g.kind.as_str(),
+                        g.status.as_str(),
+                        g.autostart.map(|b| b as i64),
+                        g.raw_config_hash,
+                        g.capability.as_str(),
+                        g.capability_note,
+                        rec,
+                        now,
+                        agent_id,
+                        g.id
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO guests(agent_id, guest_id, name, project, kind, status, autostart, config_hash,
+                     capability, capability_note, record_json, first_seen_at, last_seen_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
+                    params![
+                        agent_id,
+                        g.id,
+                        g.name,
+                        g.project,
+                        g.kind.as_str(),
+                        g.status.as_str(),
+                        g.autostart.map(|b| b as i64),
+                        g.raw_config_hash,
+                        g.capability.as_str(),
+                        g.capability_note,
+                        rec,
+                        now
+                    ],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO config_snapshots(agent_id, guest_id, config_hash, snapshot_json, created_at) VALUES(?1,?2,?3,?4,?5)",
+                params![agent_id, g.id, g.raw_config_hash, rec, now],
+            )?;
+        }
+
+        // Only mark missing guests when inventory is complete & trustworthy
+        if snapshot.inventory_complete {
+            if seen_ids.is_empty() {
+                tx.execute(
+                    "UPDATE guests SET deleted_at=?1 WHERE agent_id=?2 AND deleted_at IS NULL",
+                    params![now, agent_id],
+                )?;
+            } else {
+                let placeholders: Vec<String> = seen_ids.iter().map(|_| "?".into()).collect();
+                let sql = format!(
+                    "UPDATE guests SET deleted_at=?1 WHERE agent_id=?2 AND deleted_at IS NULL AND guest_id NOT IN ({})",
+                    placeholders.join(",")
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut vals: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+                vals.push(Box::new(now.clone()));
+                vals.push(Box::new(agent_id.to_string()));
+                for id in &seen_ids {
+                    vals.push(Box::new(id.clone()));
+                }
+                let refs: Vec<&dyn rusqlite::types::ToSql> =
+                    vals.iter().map(|v| v.as_ref()).collect();
+                stmt.execute(refs.as_slice())?;
+            }
+        }
+
+        // Resolve previous open findings for this agent, then insert new ones
+        tx.execute(
+            "UPDATE findings SET resolved_at=?1 WHERE agent_id=?2 AND resolved_at IS NULL",
+            params![now, agent_id],
+        )?;
+        for f in findings {
+            tx.execute(
+                "INSERT INTO findings(agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    agent_id,
+                    f.guest_id,
+                    f.guest_name,
+                    f.rule_key,
+                    f.rule_version as i64,
+                    f.severity.as_str(),
+                    f.title,
+                    f.detail,
+                    f.expected,
+                    f.actual,
+                    f.detected_at.to_rfc3339()
+                ],
+            )?;
+        }
+
+        for c in changes {
+            tx.execute(
+                "INSERT INTO changes(agent_id, guest_id, guest_name, kind, summary, before_hash, after_hash, diff_json, detected_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    agent_id,
+                    c.guest_id,
+                    c.guest_name,
+                    c.kind.as_str(),
+                    c.summary,
+                    c.before_hash,
+                    c.after_hash,
+                    c.diff_json.as_ref().map(|v| v.to_string()),
+                    c.detected_at.to_rfc3339()
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        // Bound WAL growth under heartbeat/full-report load
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+
+    pub fn previous_guests(&self, agent_id: &str) -> Result<Vec<GuestRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT record_json FROM guests WHERE agent_id=?1 AND deleted_at IS NULL")?;
+        let rows = stmt.query_map(params![agent_id], |r| {
+            let s: String = r.get(0)?;
+            Ok(s)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let s = row?;
+            if let Ok(g) = serde_json::from_str::<GuestRecord>(&s) {
+                out.push(g);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_agents(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, hostname, label, agent_version, arch, os, has_incus, has_libvirt, has_qemu,
+                    inventory_hash, last_seen_at, enrolled_at, revoked_at,
+                    (SELECT COUNT(*) FROM guests g WHERE g.agent_id=agents.id AND g.deleted_at IS NULL) as guest_count,
+                    (SELECT COUNT(*) FROM findings f WHERE f.agent_id=agents.id AND f.resolved_at IS NULL) as open_findings
+             FROM agents ORDER BY hostname",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "hostname": r.get::<_, String>(1)?,
+                "label": r.get::<_, Option<String>>(2)?,
+                "agent_version": r.get::<_, Option<String>>(3)?,
+                "arch": r.get::<_, Option<String>>(4)?,
+                "os": r.get::<_, Option<String>>(5)?,
+                "has_incus": r.get::<_, i64>(6)? == 1,
+                "has_libvirt": r.get::<_, i64>(7)? == 1,
+                "has_qemu": r.get::<_, i64>(8)? == 1,
+                "inventory_hash": r.get::<_, Option<String>>(9)?,
+                "last_seen_at": r.get::<_, Option<String>>(10)?,
+                "enrolled_at": r.get::<_, String>(11)?,
+                "revoked_at": r.get::<_, Option<String>>(12)?,
+                "guest_count": r.get::<_, i64>(13)?,
+                "open_findings": r.get::<_, i64>(14)?,
+            }))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_guests(&self, agent_id: Option<&str>) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if agent_id.is_some() {
+            "SELECT agent_id, guest_id, name, project, kind, status, autostart, config_hash, capability, capability_note, record_json, last_seen_at
+             FROM guests WHERE deleted_at IS NULL AND agent_id=?1 ORDER BY name"
+        } else {
+            "SELECT agent_id, guest_id, name, project, kind, status, autostart, config_hash, capability, capability_note, record_json, last_seen_at
+             FROM guests WHERE deleted_at IS NULL ORDER BY name"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row| -> rusqlite::Result<serde_json::Value> {
+            let record_json: String = r.get(10)?;
+            let record: serde_json::Value =
+                serde_json::from_str(&record_json).unwrap_or(serde_json::Value::Null);
+            Ok(serde_json::json!({
+                "agent_id": r.get::<_, String>(0)?,
+                "guest_id": r.get::<_, String>(1)?,
+                "name": r.get::<_, String>(2)?,
+                "project": r.get::<_, Option<String>>(3)?,
+                "kind": r.get::<_, String>(4)?,
+                "status": r.get::<_, String>(5)?,
+                "autostart": r.get::<_, Option<i64>>(6)?.map(|v| v == 1),
+                "config_hash": r.get::<_, String>(7)?,
+                "capability": r.get::<_, String>(8)?,
+                "capability_note": r.get::<_, Option<String>>(9)?,
+                "record": record,
+                "last_seen_at": r.get::<_, String>(11)?,
+            }))
+        };
+        let mut out = Vec::new();
+        if let Some(aid) = agent_id {
+            for row in stmt.query_map(params![aid], map_row)? {
+                out.push(row?);
+            }
+        } else {
+            for row in stmt.query_map([], map_row)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_findings(&self, open_only: bool) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if open_only {
+            "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at
+             FROM findings WHERE resolved_at IS NULL ORDER BY detected_at DESC LIMIT 500"
+        } else {
+            "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at
+             FROM findings ORDER BY detected_at DESC LIMIT 500"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, i64>(0)?,
+                "agent_id": r.get::<_, String>(1)?,
+                "guest_id": r.get::<_, Option<String>>(2)?,
+                "guest_name": r.get::<_, Option<String>>(3)?,
+                "rule_key": r.get::<_, String>(4)?,
+                "rule_version": r.get::<_, i64>(5)?,
+                "severity": r.get::<_, String>(6)?,
+                "title": r.get::<_, String>(7)?,
+                "detail": r.get::<_, String>(8)?,
+                "expected": r.get::<_, Option<String>>(9)?,
+                "actual": r.get::<_, Option<String>>(10)?,
+                "detected_at": r.get::<_, String>(11)?,
+                "resolved_at": r.get::<_, Option<String>>(12)?,
+            }))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_changes(&self, limit: i64) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, guest_id, guest_name, kind, summary, before_hash, after_hash, diff_json, detected_at
+             FROM changes ORDER BY detected_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            let diff: Option<String> = r.get(8)?;
+            Ok(serde_json::json!({
+                "id": r.get::<_, i64>(0)?,
+                "agent_id": r.get::<_, String>(1)?,
+                "guest_id": r.get::<_, Option<String>>(2)?,
+                "guest_name": r.get::<_, Option<String>>(3)?,
+                "kind": r.get::<_, String>(4)?,
+                "summary": r.get::<_, String>(5)?,
+                "before_hash": r.get::<_, Option<String>>(6)?,
+                "after_hash": r.get::<_, Option<String>>(7)?,
+                "diff": diff.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+                "detected_at": r.get::<_, String>(9)?,
+            }))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn dashboard_stats(&self) -> Result<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let agents: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agents WHERE revoked_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let guests: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM guests WHERE deleted_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let findings: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM findings WHERE resolved_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let critical: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM findings WHERE resolved_at IS NULL AND severity IN ('high','critical')",
+            [],
+            |r| r.get(0),
+        )?;
+        let changes_24h: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM changes WHERE detected_at >= ?1",
+            params![(Utc::now() - Duration::hours(24)).to_rfc3339()],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::json!({
+            "agents": agents,
+            "guests": guests,
+            "open_findings": findings,
+            "high_findings": critical,
+            "changes_24h": changes_24h,
+        }))
+    }
+
+    pub fn revoke_agent(&self, agent_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE agents SET revoked_at=?1 WHERE id=?2",
+            params![Utc::now().to_rfc3339(), agent_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn compact_history(&self, retention_days: i64) -> Result<u64> {
+        let cutoff = (Utc::now() - Duration::days(retention_days)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut n = 0u64;
+        n += conn.execute(
+            "DELETE FROM config_snapshots WHERE created_at < ?1 AND id NOT IN (
+                SELECT MAX(id) FROM config_snapshots GROUP BY agent_id, guest_id
+             )",
+            params![cutoff],
+        )? as u64;
+        n += conn.execute(
+            "DELETE FROM findings WHERE resolved_at IS NOT NULL AND resolved_at < ?1",
+            params![cutoff],
+        )? as u64;
+        n += conn.execute("DELETE FROM nonces WHERE used_at < ?1", params![cutoff])? as u64;
+        Ok(n)
+    }
+}

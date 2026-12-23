@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/virtmirror-common",
+  "crates/virtmirror-master",
+  "crates/virtmirror-agent",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["VirtMirror"]
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "signal", "time", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+uuid = { version = "=1.16.0", features = ["v4", "serde"] }
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+rand = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+axum = { version = "0.8", features = ["macros"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
+argon2 = "0.5"
+password-hash = "0.5"
+jsonwebtoken = "9"
+bytes = "1"
+futures = "0.3"
+tempfile = "3"
+aes-gcm = "0.10"

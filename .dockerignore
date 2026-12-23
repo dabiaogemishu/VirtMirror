@@ -1,0 +1,15 @@
+target/
+**/target/
+node_modules/
+web/node_modules/
+web/dist/
+data/
+dist/
+.git/
+.github/
+*.db
+*.db-*
+*.log
+.env
+验收报告.md
+ACCEPTANCE.md

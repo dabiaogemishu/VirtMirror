@@ -1,0 +1,16 @@
+[Unit]
+Description=VirtMirror Agent (照妖镜)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/virtmirror-agent run --data-dir /var/lib/virtmirror-agent
+Restart=on-failure
+RestartSec=5
+MemoryMax=128M
+CPUQuota=20%
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,135 @@
+[
+  {
+    "name": "web-lxc",
+    "project": "default",
+    "type": "container",
+    "status": "Running",
+    "architecture": "x86_64",
+    "description": "示例 LXC",
+    "config": {
+      "limits.cpu": "2",
+      "limits.memory": "1GiB",
+      "boot.autostart": "true",
+      "security.privileged": "true",
+      "security.nesting": "true"
+    },
+    "expanded_devices": {
+      "eth0": {
+        "type": "nic",
+        "nictype": "bridged",
+        "network": "incusbr0"
+      },
+      "root": {
+        "type": "disk",
+        "pool": "default",
+        "path": "/"
+      },
+      "homedata": {
+        "type": "disk",
+        "source": "/home/shared",
+        "path": "/mnt/home",
+        "readonly": "false"
+      },
+      "shadow": {
+        "type": "disk",
+        "source": "/etc/shadow",
+        "path": "/mnt/shadow",
+        "readonly": "true"
+      },
+      "http": {
+        "type": "proxy",
+        "listen": "tcp:0.0.0.0:8080",
+        "connect": "tcp:127.0.0.1:80"
+      },
+      "gpu0": {
+        "type": "gpu",
+        "source": "/dev/dri/card0"
+      }
+    },
+    "state": {
+      "network": {
+        "eth0": {
+          "addresses": [
+            {
+              "family": "inet",
+              "address": "10.0.0.2"
+            },
+            {
+              "family": "inet6",
+              "address": "fd42::2"
+            }
+          ]
+        }
+      }
+    },
+    "snapshots": [
+      {
+        "name": "snap0",
+        "stateful": false
+      }
+    ]
+  },
+  {
+    "name": "db-vm",
+    "project": "prod",
+    "type": "virtual-machine",
+    "status": "Running",
+    "architecture": "x86_64",
+    "config": {
+      "limits.cpu": "4",
+      "limits.memory": "4GiB",
+      "boot.autostart": "false",
+      "security.secureboot": "true"
+    },
+    "expanded_devices": {
+      "eth0": {
+        "type": "nic",
+        "nictype": "bridged",
+        "network": "incusbr0"
+      },
+      "root": {
+        "type": "disk",
+        "pool": "default",
+        "path": "/"
+      }
+    },
+    "state": {
+      "network": {
+        "eth0": {
+          "addresses": [
+            {
+              "family": "inet",
+              "address": "10.0.0.10"
+            }
+          ]
+        }
+      }
+    },
+    "snapshots": []
+  },
+  {
+    "name": "safe-lxc",
+    "project": "default",
+    "type": "container",
+    "status": "Stopped",
+    "architecture": "x86_64",
+    "config": {
+      "limits.cpu": "1",
+      "limits.memory": "512MiB",
+      "security.privileged": "false"
+    },
+    "expanded_devices": {
+      "eth0": {
+        "type": "nic",
+        "nictype": "bridged",
+        "network": "incusbr0"
+      },
+      "root": {
+        "type": "disk",
+        "pool": "default",
+        "path": "/"
+      }
+    },
+    "snapshots": []
+  }
+]

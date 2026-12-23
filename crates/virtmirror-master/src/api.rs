@@ -1,0 +1,684 @@
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use std::sync::Arc;
+use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
+use virtmirror_common::{sha256_hex, AgentReport, EnrollRequest, EnrollResponse, IngestResponse};
+
+use crate::auth::{self, bearer_user};
+use crate::config::Config;
+use crate::db::Db;
+use crate::review;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Arc<Db>,
+    pub cfg: Arc<Config>,
+}
+
+pub fn router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/auth/login", post(login))
+        .route("/api/dashboard", get(dashboard))
+        .route("/api/agents", get(list_agents))
+        .route("/api/agents/{id}/revoke", post(revoke_agent))
+        .route("/api/guests", get(list_guests))
+        .route("/api/findings", get(list_findings))
+        .route("/api/changes", get(list_changes))
+        .route("/api/enroll/token", post(create_enroll_token))
+        .route("/api/enroll", post(enroll_agent))
+        .route("/api/agent/ingest", post(ingest))
+        .route("/api/agent/install.sh", get(install_script))
+        .route("/api/agent/manifest.json", get(agent_manifest))
+        .route("/api/agent/binaries/{name}", get(agent_binary))
+        .route(
+            "/api/ai/profiles",
+            get(list_ai_profiles).post(create_ai_profile),
+        )
+        .route("/api/ai/profiles/{id}", post(update_ai_profile))
+        .route("/api/ai/profiles/{id}/delete", post(delete_ai_profile))
+        .route(
+            "/api/ai/profiles/{id}/default",
+            post(set_default_ai_profile),
+        )
+        .route("/api/ai/test", post(test_ai))
+        .route("/api/ai/review", post(run_ai_review))
+        .route("/api/ai/reviews", get(list_ai_reviews))
+        .route("/api/ai/status", get(ai_status))
+        .with_state(state.clone());
+
+    let static_dir = state.cfg.static_dir.clone();
+    Router::new()
+        .merge(api)
+        .nest_service("/assets", ServeDir::new(static_dir.join("assets")))
+        .fallback(get(spa_fallback).with_state(state))
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(
+        serde_json::json!({"ok": true, "name": "VirtMirror", "version": env!("CARGO_PKG_VERSION")}),
+    )
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+async fn login(State(st): State<AppState>, Json(req): Json<LoginReq>) -> Response {
+    match st.db.verify_admin(&req.username, &req.password) {
+        Ok(true) => match auth::issue_jwt(&req.username, &st.cfg.jwt_secret, 24) {
+            Ok(token) => {
+                Json(serde_json::json!({"token": token, "username": req.username})).into_response()
+            }
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        },
+        Ok(false) => (StatusCode::UNAUTHORIZED, "用户名或密码错误").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+    bearer_user(headers, &st.cfg.jwt_secret)
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()).into_response())
+}
+
+async fn dashboard(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.dashboard_stats() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn list_agents(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.list_agents() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn revoke_agent(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.revoke_agent(&id) {
+        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct GuestsQuery {
+    agent_id: Option<String>,
+}
+
+async fn list_guests(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GuestsQuery>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.list_guests(q.agent_id.as_deref()) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct FindingsQuery {
+    open: Option<bool>,
+}
+
+async fn list_findings(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FindingsQuery>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.list_findings(q.open.unwrap_or(true)) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn list_changes(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.list_changes(200) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct EnrollTokenReq {
+    label: Option<String>,
+}
+
+async fn create_enroll_token(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EnrollTokenReq>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st
+        .db
+        .create_enroll_token(req.label.as_deref(), st.cfg.enroll_token_ttl_secs)
+    {
+        Ok((token, expires_at)) => {
+            let master_url = display_master_url(&st.cfg.bind);
+            let install = format!(
+                "curl -fsSL '{master_url}/api/agent/install.sh' | sudo bash -s -- --master '{master_url}' --token '{token}'"
+            );
+            Json(serde_json::json!({
+                "token": token,
+                "expires_at": expires_at,
+                "install_command": install,
+                "ttl_secs": st.cfg.enroll_token_ttl_secs,
+            }))
+            .into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn enroll_agent(State(st): State<AppState>, Json(req): Json<EnrollRequest>) -> Response {
+    if let Err(e) = st.db.consume_enroll_token(&req.token) {
+        return (StatusCode::UNAUTHORIZED, e.to_string()).into_response();
+    }
+    match st.db.create_agent(
+        &req.hostname,
+        &req.agent_version,
+        &req.arch,
+        &req.os,
+        &req.capabilities,
+    ) {
+        Ok((agent_id, secret)) => {
+            let master_url = display_master_url(&st.cfg.bind);
+            Json(EnrollResponse {
+                agent_id,
+                agent_secret: secret,
+                master_url,
+                collect_interval_secs: st.cfg.collect_interval_secs,
+                heartbeat_interval_secs: st.cfg.heartbeat_interval_secs,
+            })
+            .into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn ingest(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    // Peek agent id for secret lookup
+    let agent_id = match headers
+        .get(virtmirror_common::headers::AGENT_ID)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(id) => id.to_string(),
+        None => return (StatusCode::UNAUTHORIZED, "缺少 Agent ID").into_response(),
+    };
+
+    let secret = match st.db.agent_secret_hash(&agent_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return (StatusCode::UNAUTHORIZED, "未知或已吊销的 Agent").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    // In v0.1 secret_hash column stores the raw shared secret (high-entropy random).
+    let auth = match auth::verify_agent_hmac(
+        &headers,
+        "POST",
+        "/api/agent/ingest",
+        &body,
+        &secret,
+        st.cfg.max_timestamp_skew_secs,
+    ) {
+        Ok(a) => a,
+        Err(e) => return (e.status(), e.message()).into_response(),
+    };
+
+    if auth.agent_id != agent_id {
+        return (StatusCode::UNAUTHORIZED, "Agent ID 不一致").into_response();
+    }
+
+    match st.db.check_and_store_nonce(&agent_id, &auth.nonce) {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::UNAUTHORIZED, "nonce 重用").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+
+    let report: AgentReport = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("JSON 无效: {e}")).into_response(),
+    };
+
+    let body_hash = sha256_hex(&body);
+
+    match report {
+        AgentReport::Heartbeat {
+            agent_id: aid,
+            agent_version,
+            hostname,
+            inventory_hash,
+            ..
+        } => {
+            if aid != agent_id {
+                return (StatusCode::BAD_REQUEST, "agent_id 不匹配").into_response();
+            }
+            if let Err(e) =
+                st.db
+                    .touch_agent_heartbeat(&aid, &hostname, &agent_version, &inventory_hash)
+            {
+                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+            Json(IngestResponse {
+                ok: true,
+                persisted: false,
+                collect_interval_secs: st.cfg.collect_interval_secs,
+                heartbeat_interval_secs: st.cfg.heartbeat_interval_secs,
+                force_full_next: false,
+                message: None,
+            })
+            .into_response()
+        }
+        AgentReport::FullSnapshot {
+            agent_id: aid,
+            snapshot,
+            batch_id,
+        } => {
+            if aid != agent_id {
+                return (StatusCode::BAD_REQUEST, "agent_id 不匹配").into_response();
+            }
+            match st.db.batch_already_persisted(&batch_id, &body_hash) {
+                Ok(Some(true)) => {
+                    return Json(IngestResponse {
+                        ok: true,
+                        persisted: false,
+                        collect_interval_secs: st.cfg.collect_interval_secs,
+                        heartbeat_interval_secs: st.cfg.heartbeat_interval_secs,
+                        force_full_next: false,
+                        message: Some("幂等：批次已存在".into()),
+                    })
+                    .into_response();
+                }
+                Ok(None) => {}
+                Ok(Some(false)) => unreachable!(),
+                Err(e) => {
+                    return (StatusCode::CONFLICT, e.to_string()).into_response();
+                }
+            }
+
+            let prev = match st.db.previous_guests(&aid) {
+                Ok(p) => p,
+                Err(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                }
+            };
+            let (findings, changes) = review::review_snapshot(&prev, &snapshot);
+            if let Err(e) = st.db.apply_snapshot(&aid, &snapshot, &findings, &changes) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+            if let Err(e) = st.db.mark_batch(&batch_id, &aid, &body_hash) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+            Json(IngestResponse {
+                ok: true,
+                persisted: true,
+                collect_interval_secs: st.cfg.collect_interval_secs,
+                heartbeat_interval_secs: st.cfg.heartbeat_interval_secs,
+                force_full_next: false,
+                message: None,
+            })
+            .into_response()
+        }
+    }
+}
+
+async fn agent_manifest(State(st): State<AppState>) -> Response {
+    let bin_dir = &st.cfg.bin_dir;
+    let mut agents = serde_json::Map::new();
+    for arch in ["amd64", "arm64"] {
+        // Prefer arch-suffixed name, fall back to plain virtmirror-agent for amd64
+        let candidates = [
+            bin_dir.join(format!("virtmirror-agent-{arch}")),
+            if arch == "amd64" {
+                bin_dir.join("virtmirror-agent")
+            } else {
+                bin_dir.join(format!("virtmirror-agent-{arch}"))
+            },
+        ];
+        for path in candidates {
+            if path.is_file() {
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let sha = virtmirror_common::sha256_hex(&bytes);
+                        agents.insert(
+                            arch.to_string(),
+                            serde_json::json!({
+                                "name": path.file_name().and_then(|s| s.to_str()).unwrap_or("virtmirror-agent"),
+                                "sha256": sha,
+                                "size": bytes.len(),
+                                "url": format!("/api/agent/binaries/{}", path.file_name().and_then(|s| s.to_str()).unwrap_or("virtmirror-agent")),
+                            }),
+                        );
+                        break;
+                    }
+                    Err(_) => continue,
+                }
+            }
+        }
+    }
+    Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "agents": agents,
+    }))
+    .into_response()
+}
+
+async fn agent_binary(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    if name.contains('/') || name.contains("..") || !name.starts_with("virtmirror-agent") {
+        return (StatusCode::BAD_REQUEST, "非法文件名").into_response();
+    }
+    let path = st.cfg.bin_dir.join(&name);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let sha = virtmirror_common::sha256_hex(&bytes);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/octet-stream")
+                .header("x-virtmirror-sha256", sha)
+                .header(
+                    "content-disposition",
+                    "attachment; filename=\"virtmirror-agent\"",
+                )
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "构造响应失败").into_response()
+                })
+        }
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            "二进制不存在，请将 virtmirror-agent 放到主控 --bin-dir",
+        )
+            .into_response(),
+    }
+}
+
+async fn install_script(State(st): State<AppState>) -> Response {
+    let master = display_master_url(&st.cfg.bind);
+    let script = format!(
+        r#"#!/bin/bash
+set -euo pipefail
+MASTER=""
+TOKEN=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --master) MASTER="$2"; shift 2;;
+    --token) TOKEN="$2"; shift 2;;
+    *) echo "未知参数: $1"; exit 1;;
+  esac
+done
+MASTER="${{MASTER:-{master}}}"
+if [[ -z "$TOKEN" ]]; then echo "需要 --token"; exit 1; fi
+ARCH=$(uname -m)
+case "$ARCH" in
+  x86_64|amd64) ARCH=amd64;;
+  aarch64|arm64) ARCH=arm64;;
+  *) echo "不支持的架构: $ARCH"; exit 1;;
+esac
+BIN_DIR=/usr/local/bin
+DATA_DIR=/var/lib/virtmirror-agent
+mkdir -p "$DATA_DIR" /tmp/virtmirror-install
+cd /tmp/virtmirror-install
+echo "获取 Agent 清单…"
+curl -fsSL "$MASTER/api/agent/manifest.json" -o manifest.json
+NAME=$(python3 -c "import json;d=json.load(open('manifest.json'));a=d.get('agents',{{}}).get('$ARCH') or {{}}; print(a.get('name',''))" 2>/dev/null || true)
+SHA=$(python3 -c "import json;d=json.load(open('manifest.json'));a=d.get('agents',{{}}).get('$ARCH') or {{}}; print(a.get('sha256',''))" 2>/dev/null || true)
+URL=$(python3 -c "import json;d=json.load(open('manifest.json'));a=d.get('agents',{{}}).get('$ARCH') or {{}}; print(a.get('url',''))" 2>/dev/null || true)
+if [[ -z "$NAME" || -z "$SHA" || -z "$URL" ]]; then
+  echo "清单中无 $ARCH 二进制"; cat manifest.json; exit 1
+fi
+echo "下载 $NAME …"
+curl -fsSL "$MASTER$URL" -o virtmirror-agent
+GOT=$(sha256sum virtmirror-agent | awk '{{print $1}}')
+if [[ "$GOT" != "$SHA" ]]; then
+  echo "SHA256 校验失败: expected=$SHA got=$GOT"; exit 1
+fi
+echo "SHA256 校验通过"
+install -m 0755 virtmirror-agent "$BIN_DIR/virtmirror-agent"
+"$BIN_DIR/virtmirror-agent" enroll --master "$MASTER" --token "$TOKEN" --data-dir "$DATA_DIR"
+cat >/etc/systemd/system/virtmirror-agent.service <<'UNIT'
+[Unit]
+Description=VirtMirror Agent (照妖镜)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/virtmirror-agent run --data-dir /var/lib/virtmirror-agent
+Restart=on-failure
+RestartSec=5
+MemoryMax=128M
+CPUQuota=20%
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+  systemctl daemon-reload || true
+  systemctl enable --now virtmirror-agent.service || true
+  echo "已启动 systemd 服务 virtmirror-agent"
+  systemctl show virtmirror-agent.service -p MemoryMax -p CPUQuotaInCorePercents -p ActiveState --no-pager || true
+else
+  echo "当前环境无可用 systemd，请手动: virtmirror-agent run --data-dir $DATA_DIR"
+fi
+echo "VirtMirror Agent 安装完成"
+"#
+    );
+    (
+        StatusCode::OK,
+        [("content-type", "text/x-shellscript; charset=utf-8")],
+        script,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct AiProfileUpdatePath {
+    // unused; path id used
+}
+
+async fn list_ai_profiles(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.list_ai_profiles() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn create_ai_profile(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::ai::AiProfileUpsert>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.upsert_ai_profile(&st.cfg.jwt_secret, None, &req) {
+        Ok(id) => Json(serde_json::json!({"ok": true, "id": id})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn update_ai_profile(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<crate::ai::AiProfileUpsert>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.upsert_ai_profile(&st.cfg.jwt_secret, Some(id), &req) {
+        Ok(id) => Json(serde_json::json!({"ok": true, "id": id})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn delete_ai_profile(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.delete_ai_profile(id) {
+        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn set_default_ai_profile(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.set_default_ai_profile(id) {
+        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AiTestReq {
+    profile_id: Option<i64>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    model: Option<String>,
+    timeout_secs: Option<u64>,
+}
+
+async fn test_ai(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AiTestReq>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    let (base_url, model, key, timeout) = if let (Some(u), Some(m), Some(k)) =
+        (req.base_url.clone(), req.model.clone(), req.api_key.clone())
+    {
+        (u, m, k, req.timeout_secs.unwrap_or(30))
+    } else {
+        match st
+            .db
+            .get_ai_profile_secret(&st.cfg.jwt_secret, req.profile_id)
+        {
+            Ok((_id, u, m, k, t)) => (u, m, k, t),
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        }
+    };
+    match crate::ai::test_connection(&base_url, &key, &model, timeout).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    }
+}
+
+async fn run_ai_review(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::ai::AiReviewRequest>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match crate::ai::run_deep_review(st.db.clone(), &st.cfg.jwt_secret, req).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn list_ai_reviews(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.list_ai_reviews(100) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn ai_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    let profiles = st.db.list_ai_profiles().unwrap_or_default();
+    let enabled = profiles.iter().any(|p| p.has_api_key);
+    Json(serde_json::json!({
+        "enabled": enabled,
+        "profile_count": profiles.len(),
+        "default_profile": profiles.iter().find(|p| p.is_default).map(|p| &p.name),
+        "note": if enabled { "已配置模型，可人工触发深度审查" } else { "未配置模型，AI 深度审查未启用；规则引擎仍正常工作" },
+    })).into_response()
+}
+
+fn display_master_url(bind: &std::net::SocketAddr) -> String {
+    let host = if bind.ip().is_unspecified() {
+        // Avoid http://0.0.0.0 which containers/clients cannot use as destination
+        "127.0.0.1".to_string()
+    } else {
+        bind.ip().to_string()
+    };
+    format!("http://{}:{}", host, bind.port())
+}
+
+async fn spa_fallback(State(st): State<AppState>) -> Response {
+    let index = st.cfg.static_dir.join("index.html");
+    match std::fs::read_to_string(&index) {
+        Ok(html) => Html(html).into_response(),
+        Err(_) => Html::<String>(
+            r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>VirtMirror</title></head>
+<body style="font-family:sans-serif;padding:2rem">
+<h1>VirtMirror 照妖镜</h1>
+<p>前端尚未构建。API 健康检查：<a href="/api/health">/api/health</a></p>
+</body></html>"#
+                .to_string(),
+        )
+        .into_response(),
+    }
+}
