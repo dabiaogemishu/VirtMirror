@@ -48,9 +48,81 @@ fn skip_number(s: &str) -> Option<&str> {
     }
 }
 
-/// Linux ephemeral UDP sockets, including systemd-timesyncd, are runtime churn.
-pub fn ephemeral_udp_port(protocol: &str, port: u16) -> bool {
-    protocol.to_ascii_lowercase().starts_with("udp") && port >= 32768
+/// Kernel default when the host range cannot be read.
+pub const DEFAULT_EPHEMERAL_LOW: u16 = 32768;
+pub const DEFAULT_EPHEMERAL_HIGH: u16 = 60999;
+
+/// UDP clients whose local port is assigned from the ephemeral range.
+/// `ss` truncates process names to 15 characters.
+pub fn transient_udp_client(process: &str) -> bool {
+    let name = process.trim();
+    const NAMES: &[&str] = &[
+        "systemd-timesyncd",
+        "systemd-timesyn",
+        "systemd-resolved",
+        "systemd-resolve",
+        "systemd-networkd",
+        "systemd-network",
+        "NetworkManager",
+        "dhclient",
+        "dhcpcd",
+        "chronyd",
+        "ntpd",
+        "rpc.statd",
+    ];
+    NAMES.contains(&name)
+}
+
+/// Whether a UDP socket is host configuration rather than a transient client port.
+///
+/// A port outside the host ephemeral range is configuration. Inside that range,
+/// an unconnected UDP socket looks the same whether the process bound a fixed
+/// port or asked the kernel for any free port, so the owning process decides:
+/// known outbound clients are transient, a named service is configuration, and
+/// an unattributed socket is treated as transient.
+pub fn udp_port_is_configuration(
+    port: u16,
+    process: Option<&str>,
+    ephemeral_low: Option<u16>,
+    ephemeral_high: Option<u16>,
+) -> bool {
+    let (low, high) = match (ephemeral_low, ephemeral_high) {
+        (Some(low), Some(high)) if low > 0 && high >= low => (low, high),
+        // Older snapshots did not record the host range. Privileged ports stay
+        // configuration; an unattributed port at or above 1024 does not.
+        _ => {
+            if port < 1024 {
+                return true;
+            }
+            return match process {
+                Some(name) if transient_udp_client(name) => false,
+                Some(_) => true,
+                None => false,
+            };
+        }
+    };
+    if port < low || port > high {
+        return true;
+    }
+    match process {
+        Some(name) if transient_udp_client(name) => false,
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn port_counts(
+    protocol: &str,
+    port: u16,
+    process: Option<&str>,
+    ephemeral_low: Option<u16>,
+    ephemeral_high: Option<u16>,
+) -> bool {
+    if protocol.to_ascii_lowercase().starts_with("udp") {
+        udp_port_is_configuration(port, process, ephemeral_low, ephemeral_high)
+    } else {
+        true
+    }
 }
 
 /// Normalize a firewall expression for configuration identity.
@@ -111,11 +183,23 @@ fn docker_addr_at(expr: &str, start: usize) -> Option<(usize, ())> {
     Some((start + consumed, ()))
 }
 
-fn stable_port_keys(ports: impl IntoIterator<Item = (String, String, u16)>) -> Vec<String> {
+fn stable_port_keys(
+    ports: impl IntoIterator<Item = (String, String, u16, Option<String>)>,
+    ephemeral_low: Option<u16>,
+    ephemeral_high: Option<u16>,
+) -> Vec<String> {
     let mut keys: Vec<String> = ports
         .into_iter()
-        .filter(|(protocol, _, port)| !ephemeral_udp_port(protocol, *port))
-        .map(|(protocol, address, port)| format!("{protocol}:{address}:{port}"))
+        .filter(|(protocol, _, port, process)| {
+            port_counts(
+                protocol,
+                *port,
+                process.as_deref(),
+                ephemeral_low,
+                ephemeral_high,
+            )
+        })
+        .map(|(protocol, address, port, _)| format!("{protocol}:{address}:{port}"))
         .collect();
     keys.sort();
     keys.dedup();
@@ -147,9 +231,18 @@ pub fn stable_inventory_hash(snap: &HostSnapshot) -> String {
     guests.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     let hash_input = serde_json::json!({
         "guests": guests,
-        "ports": stable_port_keys(snap.listening_ports.iter().map(|p| {
-            (p.protocol.clone(), p.address.clone(), p.port)
-        })),
+        "ports": stable_port_keys(
+            snap.listening_ports.iter().map(|p| {
+                (
+                    p.protocol.clone(),
+                    p.address.clone(),
+                    p.port,
+                    p.process.clone(),
+                )
+            }),
+            snap.udp_ephemeral_low,
+            snap.udp_ephemeral_high,
+        ),
         "fw": stable_fw_keys(snap.firewall_rules.iter().map(|r| r.expression.clone())),
     });
     hash_json(&hash_input)
@@ -184,11 +277,16 @@ pub fn stable_inventory_hash_json(raw: &str) -> Option<String> {
     guest_keys.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     let hash_input = serde_json::json!({
         "guests": guest_keys,
-        "ports": stable_port_keys(ports.iter().map(|p| (
-            p.get("protocol").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            p.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
-        ))),
+        "ports": stable_port_keys(
+            ports.iter().map(|p| (
+                p.get("protocol").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                p.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+                p.get("process").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            )),
+            value.get("udp_ephemeral_low").and_then(|v| v.as_u64()).map(|v| v as u16),
+            value.get("udp_ephemeral_high").and_then(|v| v.as_u64()).map(|v| v as u16),
+        ),
         "fw": stable_fw_keys(rules.iter().map(|r| {
             r.get("expression").and_then(|v| v.as_str()).unwrap_or("").to_string()
         })),
@@ -210,9 +308,32 @@ mod tests {
 
     #[test]
     fn ignores_ephemeral_udp_and_docker_address_churn() {
-        assert!(ephemeral_udp_port("udp", 41234));
-        assert!(!ephemeral_udp_port("tcp", 41234));
-        assert!(!ephemeral_udp_port("udp", 123));
+        // Host range 1024-65535: timesyncd client ports are transient, a named
+        // UDP service on a high port is still configuration.
+        assert!(!udp_port_is_configuration(
+            1404,
+            Some("systemd-timesyn"),
+            Some(1024),
+            Some(65535)
+        ));
+        assert!(udp_port_is_configuration(
+            51820,
+            Some("wireguard"),
+            Some(1024),
+            Some(65535)
+        ));
+        assert!(udp_port_is_configuration(
+            53,
+            Some("dnsmasq"),
+            Some(1024),
+            Some(65535)
+        ));
+        assert!(!udp_port_is_configuration(
+            19090,
+            None,
+            Some(1024),
+            Some(65535)
+        ));
         let a = stable_firewall_identity("ip saddr 172.17.0.2 counter packets 3 bytes 9 accept");
         let b = stable_firewall_identity("ip saddr 172.17.0.3 counter packets 8 bytes 90 accept");
         assert_eq!(a, b);

@@ -1286,6 +1286,8 @@ mod tests {
             inventory_hash: hash.into(),
             traffic_hash: "t".into(),
             traffic: TrafficReport::default(),
+            udp_ephemeral_low: Some(1024),
+            udp_ephemeral_high: Some(65535),
         }
     }
 
@@ -1362,6 +1364,28 @@ mod tests {
         second.inventory_hash = "old-volatile-2".into();
         second.firewall_rules[0].expression =
             "tcp dport 22 counter packets 9 bytes 900 accept".into();
+        first.udp_ephemeral_low = Some(1024);
+        first.udp_ephemeral_high = Some(65535);
+        second.udp_ephemeral_low = Some(1024);
+        second.udp_ephemeral_high = Some(65535);
+        first
+            .listening_ports
+            .push(virtmirror_common::HostListeningPort {
+                protocol: "udp".into(),
+                address: "0.0.0.0".into(),
+                port: 1404,
+                process: Some("systemd-timesyn".into()),
+                pid: Some(11),
+            });
+        second
+            .listening_ports
+            .push(virtmirror_common::HostListeningPort {
+                protocol: "udp".into(),
+                address: "0.0.0.0".into(),
+                port: 30948,
+                process: Some("systemd-timesyn".into()),
+                pid: Some(11),
+            });
         {
             let conn = db.conn.lock().unwrap();
             conn.execute(

@@ -2,6 +2,20 @@ use anyhow::Result;
 use std::path::Path;
 use virtmirror_common::{FirewallRuleSummary, HostListeningPort};
 
+/// Read the host ephemeral port range used to tell client UDP sockets from services.
+pub fn udp_ephemeral_range() -> (u16, u16) {
+    let text =
+        std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
+    let mut parts = text.split_whitespace();
+    let low = parts.next().and_then(|v| v.parse().ok()).unwrap_or(32768);
+    let high = parts.next().and_then(|v| v.parse().ok()).unwrap_or(60999);
+    if low > 0 && high >= low {
+        (low, high)
+    } else {
+        (32768, 60999)
+    }
+}
+
 pub fn listening_ports() -> Result<Vec<HostListeningPort>> {
     let mut ports = Vec::new();
     // Prefer ss

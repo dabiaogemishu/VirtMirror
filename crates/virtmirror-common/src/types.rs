@@ -235,6 +235,12 @@ pub struct HostSnapshot {
     /// Infrequent, bounded traffic / process snapshot. Absent on older agents.
     #[serde(default)]
     pub traffic: TrafficReport,
+    /// Host `ip_local_port_range` low bound. Absent on older snapshots.
+    #[serde(default)]
+    pub udp_ephemeral_low: Option<u16>,
+    /// Host `ip_local_port_range` high bound. Absent on older snapshots.
+    #[serde(default)]
+    pub udp_ephemeral_high: Option<u16>,
 }
 
 /// Host-level traffic collection result. Never fabricated when observation is impossible.

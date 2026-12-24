@@ -76,6 +76,7 @@ pub fn collect_host(fixtures: Option<&Path>) -> Result<HostSnapshot> {
     }
 
     let listening_ports = host::listening_ports().unwrap_or_default();
+    let (udp_ephemeral_low, udp_ephemeral_high) = host::udp_ephemeral_range();
     let firewall_rules = host::firewall_rules(fixtures).unwrap_or_default();
     let mut traffic = traffic::collect_traffic(&mut guests, fixtures);
     processes::attach_processes(&guests, &mut traffic, fixtures);
@@ -118,6 +119,8 @@ pub fn collect_host(fixtures: Option<&Path>) -> Result<HostSnapshot> {
         inventory_hash: String::new(),
         traffic_hash,
         traffic,
+        udp_ephemeral_low: Some(udp_ephemeral_low),
+        udp_ephemeral_high: Some(udp_ephemeral_high),
     };
     snap.inventory_hash = stable_inventory_hash(&snap);
     Ok(snap)
