@@ -109,7 +109,9 @@ async fn main() -> Result<()> {
     if let Some(ref u) = cfg.public_url {
         tracing::info!("对外公开地址 VIRTMIRROR_PUBLIC_URL={}", u);
     } else {
-        tracing::warn!("未设置 VIRTMIRROR_PUBLIC_URL；反代部署时 Agent 登记会得到 127.0.0.1，请在 .env 中设置");
+        tracing::warn!(
+            "未设置 VIRTMIRROR_PUBLIC_URL；反代部署时 Agent 登记会得到 127.0.0.1，请在 .env 中设置"
+        );
     }
     if pass_generated {
         tracing::warn!(
