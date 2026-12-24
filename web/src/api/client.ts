@@ -21,6 +21,9 @@ export async function api<T = unknown>(
   if (token) headers.set("Authorization", `Bearer ${token}`);
   const res = await fetch(path, { ...opts, headers });
   if (res.status === 401) {
+    if (path.includes("/api/auth/login")) {
+      throw new Error("用户名或密码错误");
+    }
     setToken(null);
     throw new Error("未登录或会话已过期");
   }

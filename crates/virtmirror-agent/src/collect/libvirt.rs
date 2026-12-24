@@ -38,6 +38,8 @@ pub fn collect(fixtures: Option<&Path>) -> Result<Vec<GuestRecord>> {
                     capability: Capability::CollectionFailed,
                     capability_note: Some(format!("{e:#}")),
                     collected_at: Utc::now(),
+                    rx_bytes: None,
+                    tx_bytes: None,
                 });
             }
         }
@@ -151,8 +153,9 @@ fn collect_one(name: &str, state: &str, fixtures: Option<&Path>) -> Result<Guest
         let bridge = extract_attr_tag(&iface, "source", "bridge")
             .or_else(|| extract_attr_tag(&iface, "source", "network"));
         let model = extract_attr_tag(&iface, "model", "type");
+        let target = extract_attr_tag(&iface, "target", "dev");
         nics.push(NicInfo {
-            name: model.unwrap_or_else(|| "net".into()),
+            name: target.or(model).unwrap_or_else(|| "net".into()),
             nictype,
             network: bridge,
             network_type: None,
@@ -194,13 +197,14 @@ fn collect_one(name: &str, state: &str, fixtures: Option<&Path>) -> Result<Guest
     // Look for port forwards in qemu cmdline xmlns or <qemu:commandline>
     let mut proxies = Vec::new();
     if xml.contains("hostfwd=") {
-        for part in xml.split("hostfwd=") {
-            if let Some(rest) = part.split(&['"', ',', ' '][..]).next() {
+        for part in xml.split("hostfwd=").skip(1) {
+            if let Some(rest) = part.split(&['"', ',', ' ', '\''][..]).next() {
                 if rest.contains(':') {
+                    let (listen, connect) = rest.split_once('-').unwrap_or((rest, ""));
                     proxies.push(ProxyDevice {
                         name: "hostfwd".into(),
-                        listen: rest.to_string(),
-                        connect: String::new(),
+                        listen: listen.to_string(),
+                        connect: connect.to_string(),
                         protocol: Some("tcp".into()),
                     });
                 }
@@ -264,6 +268,8 @@ fn collect_one(name: &str, state: &str, fixtures: Option<&Path>) -> Result<Guest
         capability: Capability::Collected,
         capability_note: Some("libvirt dumpxml（无客户机内部数据）".into()),
         collected_at: Utc::now(),
+        rx_bytes: None,
+        tx_bytes: None,
     })
 }
 

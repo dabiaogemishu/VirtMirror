@@ -28,10 +28,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/login", post(login))
         .route("/api/dashboard", get(dashboard))
         .route("/api/agents", get(list_agents))
+        .route("/api/agents/{id}", get(agent_detail))
         .route("/api/agents/{id}/revoke", post(revoke_agent))
         .route("/api/guests", get(list_guests))
+        .route("/api/guests/{agent_id}/{guest_id}", get(guest_detail))
+        .route("/api/traffic", get(list_traffic))
         .route("/api/findings", get(list_findings))
+        .route("/api/findings/{id}/review", post(review_finding))
         .route("/api/changes", get(list_changes))
+        .route("/api/rules", get(list_rules))
         .route("/api/enroll/token", post(create_enroll_token))
         .route("/api/enroll", post(enroll_agent))
         .route("/api/agent/ingest", post(ingest))
@@ -97,7 +102,7 @@ async fn dashboard(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = require_admin(&st, &headers).await {
         return r;
     }
-    match st.db.dashboard_stats() {
+    match st.db.dashboard_stats_ext() {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -162,6 +167,91 @@ async fn list_findings(
     match st.db.list_findings(q.open.unwrap_or(true)) {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn agent_detail(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    let agents = match st.db.list_agents() {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(agent) = agents
+        .into_iter()
+        .find(|a| a.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))
+    else {
+        return (StatusCode::NOT_FOUND, "Agent 不存在").into_response();
+    };
+    let guests = st.db.list_guests(Some(&id)).unwrap_or_default();
+    let traffic = st.db.host_traffic(&id).ok().flatten();
+    Json(serde_json::json!({
+        "agent": agent,
+        "guests": guests,
+        "host_traffic": traffic,
+    }))
+    .into_response()
+}
+
+async fn guest_detail(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((agent_id, guest_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.guest_detail(&agent_id, &guest_id) {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "实例不存在").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn list_traffic(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GuestsQuery>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.list_traffic(q.agent_id.as_deref()) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn list_rules(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    Json(review::catalog()).into_response()
+}
+
+#[derive(Deserialize)]
+struct FindingReviewReq {
+    status: String,
+    note: Option<String>,
+}
+
+async fn review_finding(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<FindingReviewReq>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.review_finding(id, &req.status, req.note.as_deref()) {
+        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
 
@@ -345,9 +435,13 @@ async fn ingest(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
             if let Err(e) = st.db.apply_snapshot(&aid, &snapshot, &findings, &changes) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
             }
+            if let Err(e) = st.db.compact_history(st.cfg.retention_days) {
+                tracing::warn!("清理过期历史失败: {e:#}");
+            }
             if let Err(e) = st.db.mark_batch(&batch_id, &aid, &body_hash) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
             }
+            st.db.release_memory();
             Json(IngestResponse {
                 ok: true,
                 persisted: true,
@@ -456,6 +550,18 @@ esac
 BIN_DIR=/usr/local/bin
 DATA_DIR=/var/lib/virtmirror-agent
 mkdir -p "$DATA_DIR" /tmp/virtmirror-install
+# Ubuntu 24.04 默认没有 /proc/net/nf_conntrack，且通常未装 conntrack 用户态工具。
+# 仅在安装阶段补齐只读采集依赖，运行期不再安装软件包。
+if [[ ! -r /proc/net/nf_conntrack && ! -r /proc/net/ip_conntrack ]] || ! command -v conntrack >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "安装 conntrack 以便只读采集连接跟踪…"
+    apt-get update -qq || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq conntrack || echo "警告: conntrack 安装失败，流量去向可能无法采集"
+  fi
+fi
+if [[ ! -r /proc/net/nf_conntrack ]]; then
+  modprobe nf_conntrack 2>/dev/null || true
+fi
 cd /tmp/virtmirror-install
 echo "获取 Agent 清单…"
 curl -fsSL "$MASTER/api/agent/manifest.json" -o manifest.json
@@ -472,8 +578,22 @@ if [[ "$GOT" != "$SHA" ]]; then
   echo "SHA256 校验失败: expected=$SHA got=$GOT"; exit 1
 fi
 echo "SHA256 校验通过"
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet virtmirror-agent.service; then
+  echo "检测到正在运行的 virtmirror-agent，先停止以便替换二进制"
+  systemctl stop virtmirror-agent.service || true
+fi
 install -m 0755 virtmirror-agent "$BIN_DIR/virtmirror-agent"
-"$BIN_DIR/virtmirror-agent" enroll --master "$MASTER" --token "$TOKEN" --data-dir "$DATA_DIR"
+KEEP_ENROLL=0
+if [[ -f "$DATA_DIR/config.json" ]]; then
+  OLD_MASTER=$(python3 -c "import json;print(json.load(open('$DATA_DIR/config.json')).get('master_url','').rstrip('/'))" 2>/dev/null || true)
+  if [[ "$OLD_MASTER" == "${{MASTER%/}}" ]]; then
+    KEEP_ENROLL=1
+    echo "保留已有 Agent 登记，避免同一宿主机重复注册"
+  fi
+fi
+if [[ "$KEEP_ENROLL" != "1" ]]; then
+  "$BIN_DIR/virtmirror-agent" enroll --master "$MASTER" --token "$TOKEN" --data-dir "$DATA_DIR"
+fi
 cat >/etc/systemd/system/virtmirror-agent.service <<'UNIT'
 [Unit]
 Description=VirtMirror Agent (照妖镜)
@@ -494,8 +614,9 @@ WantedBy=multi-user.target
 UNIT
 if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
   systemctl daemon-reload || true
-  systemctl enable --now virtmirror-agent.service || true
-  echo "已启动 systemd 服务 virtmirror-agent"
+  systemctl enable virtmirror-agent.service || true
+  systemctl restart virtmirror-agent.service || true
+  echo "已重启 systemd 服务 virtmirror-agent"
   systemctl show virtmirror-agent.service -p MemoryMax -p CPUQuotaInCorePercents -p ActiveState --no-pager || true
 else
   echo "当前环境无可用 systemd，请手动: virtmirror-agent run --data-dir $DATA_DIR"

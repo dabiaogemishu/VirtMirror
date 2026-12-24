@@ -30,7 +30,7 @@ export default function AiSettings() {
   }
   return (
     <div>
-      <h2>LLM 模型设置</h2>
+      <div className="page-head"><div><h2>LLM 模型设置</h2><p className="muted">OpenAI 兼容接口。深度审查仅人工触发，结论仅供参考。</p></div></div>
       <div className="panel">
         <p>{status?.enabled ? <span className="ok">已配置</span> : <span className="muted">未启用</span>} — {status?.note}</p>
         <p className="muted">支持 OpenAI 兼容接口。API Key 加密保存；列表仅显示是否已配置与脱敏后缀。</p>

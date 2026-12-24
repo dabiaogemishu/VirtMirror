@@ -58,7 +58,11 @@
               "family": "inet6",
               "address": "fd42::2"
             }
-          ]
+          ],
+          "counters": {
+            "bytes_received": 123456,
+            "bytes_sent": 654321
+          }
         }
       }
     },
