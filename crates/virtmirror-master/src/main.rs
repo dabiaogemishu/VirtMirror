@@ -40,6 +40,10 @@ struct Cli {
 
     #[arg(long, env = "VIRTMIRROR_JWT_SECRET")]
     jwt_secret: Option<String>,
+
+    /// Public URL such as https://virtmirror.example.com (required behind reverse proxy)
+    #[arg(long, env = "VIRTMIRROR_PUBLIC_URL")]
+    public_url: Option<String>,
 }
 
 #[tokio::main]
@@ -87,6 +91,10 @@ async fn main() -> Result<()> {
         enroll_token_ttl_secs: 20 * 60,
         max_timestamp_skew_secs: 300,
         retention_days: 30,
+        public_url: cli
+            .public_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty()),
     };
 
     db.ensure_admin(&cli.admin_user, &admin_pass)?;
@@ -98,6 +106,11 @@ async fn main() -> Result<()> {
 
     let app = api::router(state);
     tracing::info!("VirtMirror 主控监听 {}", cfg.bind);
+    if let Some(ref u) = cfg.public_url {
+        tracing::info!("对外公开地址 VIRTMIRROR_PUBLIC_URL={}", u);
+    } else {
+        tracing::warn!("未设置 VIRTMIRROR_PUBLIC_URL；反代部署时 Agent 登记会得到 127.0.0.1，请在 .env 中设置");
+    }
     if pass_generated {
         tracing::warn!(
             "未设置 VIRTMIRROR_ADMIN_PASS，已自动生成管理员密码（仅打印一次）: 用户={} 密码={}",

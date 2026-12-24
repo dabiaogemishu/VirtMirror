@@ -113,3 +113,7 @@ cd web && npm ci && npm run build
 ## 许可证
 
 MIT，见 [LICENSE](./LICENSE)。
+
+## 反代对外地址
+
+Docker Compose / Nginx 反代部署时，请在 `.env` 设置 `VIRTMIRROR_PUBLIC_URL`（例如 `https://virtmirror.example.com`）。`install.sh` 在 IP/域名模式部署时会自动写入。未设置时，Agent 登记可能得到 `http://127.0.0.1:8787`。

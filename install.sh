@@ -27,6 +27,7 @@ ASSUME_YES=0
 HTTP_ONLY=0
 CERT_STAGING=0
 LOCAL_SRC=""
+SKIP_BUILD=0
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -126,6 +127,7 @@ parse_args() {
       --http-only) HTTP_ONLY=1; shift ;;
       --cert-staging) CERT_STAGING=1; shift ;;
       --local-src) LOCAL_SRC="$2"; shift 2 ;;
+      --skip-build) SKIP_BUILD=1; shift ;;
       --help|-h)
         cat <<EOF
 VirtMirror 主控安装脚本
@@ -272,17 +274,37 @@ VIRTMIRROR_ADMIN_USER=admin
 VIRTMIRROR_ADMIN_PASS=${pass}
 VIRTMIRROR_JWT_SECRET=${jwt}
 VIRTMIRROR_PUBLISH=127.0.0.1:${BACKEND_PORT}:${BACKEND_PORT}
+VIRTMIRROR_PUBLIC_URL=
 EOF
   chmod 600 "$envf"
   GENERATED_ADMIN_PASS="$pass"
   log "已生成 .env（权限 600）"
 }
 
+
+set_public_url() {
+  local url="$1"
+  local envf="$INSTALL_DIR/.env"
+  [[ -f "$envf" ]] || die ".env 不存在：$envf"
+  if grep -q '^VIRTMIRROR_PUBLIC_URL=' "$envf"; then
+    sed -i "s|^VIRTMIRROR_PUBLIC_URL=.*|VIRTMIRROR_PUBLIC_URL=${url}|" "$envf"
+  else
+    echo "VIRTMIRROR_PUBLIC_URL=${url}" >> "$envf"
+  fi
+  log "已写入 VIRTMIRROR_PUBLIC_URL=${url}"
+}
+
 compose_up() {
   cd "$INSTALL_DIR"
-  log "构建并启动 Docker Compose（首次可能较久）…"
-  docker compose build
-  docker compose up -d
+  if [[ "$SKIP_BUILD" -eq 1 ]]; then
+    log "跳过构建（--skip-build），使用已有镜像 virtmirror-master:local"
+    docker image inspect virtmirror-master:local >/dev/null 2>&1       || die "未找到镜像 virtmirror-master:local，请先 docker load 或去掉 --skip-build"
+    docker compose up -d --no-build
+  else
+    log "构建并启动 Docker Compose（首次可能较久）…"
+    docker compose build
+    docker compose up -d
+  fi
   log "等待健康检查…"
   local i
   for i in $(seq 1 60); do
@@ -364,6 +386,7 @@ EOF
   fi
   nginx -t
   svc_reload nginx
+  if [[ "$HTTP_ONLY" -eq 1 ]]; then set_public_url "http://$ACCESS_IP"; else set_public_url "https://$ACCESS_IP"; fi
   log "Nginx IP 反代已配置（访问 IP: $ip）"
   if [[ "$HTTP_ONLY" -eq 1 ]]; then
     log "模式：仅 HTTP（--http-only）"
@@ -425,6 +448,7 @@ HOOK
     # 无 systemd timer 时写 cron
     echo "0 3 * * * root certbot renew --quiet" > /etc/cron.d/virtmirror-certbot
   fi
+  set_public_url "https://$DOMAIN"
   log "域名证书已配置；续期由 certbot.timer 或 cron 处理，续期后自动 reload nginx"
 }
 

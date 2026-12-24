@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
-use virtmirror_common::{AgentCapabilities, EnrollRequest, AGENT_VERSION};
+use virtmirror_common::{EnrollRequest, AGENT_VERSION};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -98,8 +98,22 @@ async fn enroll(master: &str, token: &str, data_dir: &PathBuf) -> Result<()> {
         anyhow::bail!("登记失败 {status}: {text}");
     }
     let body: virtmirror_common::EnrollResponse = resp.json().await?;
+    // Prefer the URL that successfully enrolled us. Master's body.master_url may be
+    // 127.0.0.1 when the master sits behind a reverse proxy without VIRTMIRROR_PUBLIC_URL.
+    let master_url = {
+        let cli = master.trim().trim_end_matches('/').to_string();
+        let reported = body.master_url.trim().trim_end_matches('/').to_string();
+        let loopback = reported.contains("127.0.0.1") || reported.contains("localhost");
+        if !cli.is_empty() && (loopback || reported.is_empty()) {
+            cli
+        } else if !reported.is_empty() {
+            reported
+        } else {
+            cli
+        }
+    };
     let cfg = client::AgentConfig {
-        master_url: body.master_url,
+        master_url,
         agent_id: body.agent_id.clone(),
         agent_secret: body.agent_secret,
         collect_interval_secs: body.collect_interval_secs,

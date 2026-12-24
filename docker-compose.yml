@@ -17,6 +17,7 @@ services:
       VIRTMIRROR_DATA: /var/lib/virtmirror
       VIRTMIRROR_STATIC: /opt/virtmirror/web
       VIRTMIRROR_BIN: /opt/virtmirror/bin
+      VIRTMIRROR_PUBLIC_URL: ${VIRTMIRROR_PUBLIC_URL:-}
     ports:
       # 默认只绑本机，由 Nginx 反代对外；如需直连可在 .env 改 VIRTMIRROR_PUBLISH=0.0.0.0:8787:8787
       - "${VIRTMIRROR_PUBLISH:-127.0.0.1:8787:8787}"

@@ -193,7 +193,7 @@ async fn create_enroll_token(
         .create_enroll_token(req.label.as_deref(), st.cfg.enroll_token_ttl_secs)
     {
         Ok((token, expires_at)) => {
-            let master_url = display_master_url(&st.cfg.bind);
+            let master_url = display_master_url(&st.cfg);
             let install = format!(
                 "curl -fsSL '{master_url}/api/agent/install.sh' | sudo bash -s -- --master '{master_url}' --token '{token}'"
             );
@@ -221,7 +221,7 @@ async fn enroll_agent(State(st): State<AppState>, Json(req): Json<EnrollRequest>
         &req.capabilities,
     ) {
         Ok((agent_id, secret)) => {
-            let master_url = display_master_url(&st.cfg.bind);
+            let master_url = display_master_url(&st.cfg);
             Json(EnrollResponse {
                 agent_id,
                 agent_secret: secret,
@@ -432,7 +432,7 @@ async fn agent_binary(State(st): State<AppState>, Path(name): Path<String>) -> R
 }
 
 async fn install_script(State(st): State<AppState>) -> Response {
-    let master = display_master_url(&st.cfg.bind);
+    let master = display_master_url(&st.cfg);
     let script = format!(
         r#"#!/bin/bash
 set -euo pipefail
@@ -657,7 +657,11 @@ async fn ai_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
     })).into_response()
 }
 
-fn display_master_url(bind: &std::net::SocketAddr) -> String {
+fn display_master_url(cfg: &Config) -> String {
+    if let Some(url) = cfg.public_url.as_ref() {
+        return url.trim_end_matches('/').to_string();
+    }
+    let bind = &cfg.bind;
     let host = if bind.ip().is_unspecified() {
         // Avoid http://0.0.0.0 which containers/clients cannot use as destination
         "127.0.0.1".to_string()

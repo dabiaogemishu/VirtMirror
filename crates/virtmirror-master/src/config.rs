@@ -14,4 +14,6 @@ pub struct Config {
     pub enroll_token_ttl_secs: i64,
     pub max_timestamp_skew_secs: i64,
     pub retention_days: i64,
+    /// Public master URL behind reverse proxy (for agent enroll / install).
+    pub public_url: Option<String>,
 }
