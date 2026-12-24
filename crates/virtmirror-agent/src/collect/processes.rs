@@ -119,7 +119,7 @@ pub fn attach_processes(
             by_guest.entry(gid).or_default().push(row);
             continue;
         }
-        if interesting(&row) {
+        if interesting_host(&row) {
             host.push(row);
         }
     }
@@ -166,16 +166,40 @@ fn interesting(p: &ProcessHint) -> bool {
     if p.flags.iter().any(|f| f == "deleted_exe" || f == "tmp_exe") {
         return true;
     }
+    watched_name(p)
+}
+
+fn interesting_host(p: &ProcessHint) -> bool {
+    if p.flags.iter().any(|f| f == "tmp_exe") {
+        return true;
+    }
+    if p.flags.iter().any(|f| f == "deleted_exe") && !ordinary_system_exe(p.exe.as_deref()) {
+        return true;
+    }
+    watched_name(p)
+}
+
+fn watched_name(p: &ProcessHint) -> bool {
     let name = p.name.to_ascii_lowercase();
     let exe = p
         .exe
         .as_deref()
         .unwrap_or("")
+        .trim_end_matches(" (deleted)")
         .rsplit('/')
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
     WATCH_NAMES.iter().any(|w| name == *w || exe == *w)
+}
+
+pub fn ordinary_system_exe(exe: Option<&str>) -> bool {
+    let path = exe.unwrap_or("").trim_end_matches(" (deleted)");
+    path.starts_with("/usr/")
+        || path.starts_with("/lib/")
+        || path.starts_with("/lib64/")
+        || path.starts_with("/bin/")
+        || path.starts_with("/sbin/")
 }
 
 fn scan_proc() -> Vec<ProcessHint> {

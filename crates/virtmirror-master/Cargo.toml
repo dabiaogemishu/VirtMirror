@@ -31,3 +31,4 @@ bytes.workspace = true
 futures.workspace = true
 aes-gcm.workspace = true
 reqwest = { workspace = true }
+tempfile.workspace = true

@@ -227,8 +227,11 @@ pub struct HostSnapshot {
     /// True only when the agent believes the guest inventory is complete and trustworthy.
     pub inventory_complete: bool,
     pub inventory_errors: Vec<String>,
-    /// SHA-256 of canonical guest configs for change detection.
+    /// SHA-256 of stable configuration only. Excludes timestamps, counters and traffic.
     pub inventory_hash: String,
+    /// SHA-256 of bounded traffic/process observations. Used to decide full reports.
+    #[serde(default)]
+    pub traffic_hash: String,
     /// Infrequent, bounded traffic / process snapshot. Absent on older agents.
     #[serde(default)]
     pub traffic: TrafficReport,

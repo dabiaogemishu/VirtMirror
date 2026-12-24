@@ -133,6 +133,7 @@ async fn run_loop(
     let outbox_dir = data_dir.join("outbox");
     std::fs::create_dir_all(&outbox_dir)?;
     let mut last_hash = String::new();
+    let mut last_traffic_hash = String::new();
     let http = client::AgentHttp::new(cfg.clone())?;
 
     // Drain outbox first (non-blocking head: skip permanent failures)
@@ -151,9 +152,9 @@ async fn run_loop(
             }
         };
 
-        // Full snapshot on inventory/traffic change. Heartbeat otherwise.
+        // Full snapshot when stable config or bounded traffic observations change.
         // Traffic is sampled at the same minute-level collect cycle; no extra polling loop.
-        if snap.inventory_hash != last_hash {
+        if snap.inventory_hash != last_hash || snap.traffic_hash != last_traffic_hash {
             let batch_id = format!("batch_{}", uuid::Uuid::new_v4().simple());
             let report = virtmirror_common::AgentReport::FullSnapshot {
                 agent_id: cfg.agent_id.clone(),
@@ -169,6 +170,7 @@ async fn run_loop(
                         snap.guests.len()
                     );
                     last_hash = snap.inventory_hash.clone();
+                    last_traffic_hash = snap.traffic_hash.clone();
                     // Update intervals from response
                 }
                 Err(e) => {
@@ -196,16 +198,11 @@ async fn run_loop(
         if once {
             break;
         }
-        let sleep_secs = if snap.inventory_hash == last_hash {
-            cfg.heartbeat_interval_secs
-        } else {
-            cfg.collect_interval_secs
-        };
-        // After successful full report last_hash equals inventory_hash
-        let sleep_secs = if last_hash == snap.inventory_hash {
+        let unchanged = last_hash == snap.inventory_hash && last_traffic_hash == snap.traffic_hash;
+        let sleep_secs = if unchanged {
             cfg.heartbeat_interval_secs.min(cfg.collect_interval_secs)
         } else {
-            sleep_secs
+            cfg.collect_interval_secs
         };
         tokio::time::sleep(std::time::Duration::from_secs(sleep_secs.max(5))).await;
     }

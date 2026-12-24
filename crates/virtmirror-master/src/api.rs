@@ -435,6 +435,9 @@ async fn ingest(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
             if let Err(e) = st.db.apply_snapshot(&aid, &snapshot, &findings, &changes) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
             }
+            if let Err(e) = st.db.compact_history(st.cfg.retention_days) {
+                tracing::warn!("清理过期历史失败: {e:#}");
+            }
             if let Err(e) = st.db.mark_batch(&batch_id, &aid, &body_hash) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
             }
@@ -546,6 +549,18 @@ esac
 BIN_DIR=/usr/local/bin
 DATA_DIR=/var/lib/virtmirror-agent
 mkdir -p "$DATA_DIR" /tmp/virtmirror-install
+# Ubuntu 24.04 默认没有 /proc/net/nf_conntrack，且通常未装 conntrack 用户态工具。
+# 仅在安装阶段补齐只读采集依赖，运行期不再安装软件包。
+if [[ ! -r /proc/net/nf_conntrack && ! -r /proc/net/ip_conntrack ]] || ! command -v conntrack >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "安装 conntrack 以便只读采集连接跟踪…"
+    apt-get update -qq || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq conntrack || echo "警告: conntrack 安装失败，流量去向可能无法采集"
+  fi
+fi
+if [[ ! -r /proc/net/nf_conntrack ]]; then
+  modprobe nf_conntrack 2>/dev/null || true
+fi
 cd /tmp/virtmirror-install
 echo "获取 Agent 清单…"
 curl -fsSL "$MASTER/api/agent/manifest.json" -o manifest.json

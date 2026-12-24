@@ -325,8 +325,8 @@ pub fn catalog() -> Vec<RuleCatalogEntry> {
             "恶意程序",
             Severity::High,
             "进程可执行文件已删除",
-            "运行中的二进制已从磁盘删除，常见于落地后自删除。",
-            "软件升级重启前也可能短暂出现。",
+            "客户机进程，或宿主机临时/非常见路径上的已删除可执行文件。",
+            "宿主机 /usr、/lib、/bin、/sbin 下的系统程序在软件升级后常显示 deleted，不单独作为高危恶意程序。",
         ),
         e(
             "process.tmp_exe",
@@ -1152,7 +1152,9 @@ fn review_process(
             ),
         );
     }
-    if p.flags.iter().any(|f| f == "deleted_exe") {
+    if p.flags.iter().any(|f| f == "deleted_exe")
+        && (!host || !ordinary_system_exe(p.exe.as_deref()))
+    {
         push(
             "process.deleted_exe",
             "malware",
@@ -1194,6 +1196,15 @@ fn unique_remote(
         }
     }
     s.into_iter().collect()
+}
+
+fn ordinary_system_exe(exe: Option<&str>) -> bool {
+    let path = exe.unwrap_or("").trim_end_matches(" (deleted)");
+    path.starts_with("/usr/")
+        || path.starts_with("/lib/")
+        || path.starts_with("/lib64/")
+        || path.starts_with("/bin/")
+        || path.starts_with("/sbin/")
 }
 
 fn is_public(ip: &str) -> bool {
@@ -1383,6 +1394,44 @@ mod tests {
         assert!(f.iter().any(|x| x.rule_key == "traffic.miner_port"));
         assert!(f.iter().any(|x| x.rule_key == "process.miner"));
         assert!(f.iter().any(|x| x.rule_key == "process.stratum_cmdline"));
+    }
+
+    #[test]
+    fn host_system_deleted_exe_is_not_high_malware() {
+        let host_sys = ProcessHint {
+            pid: 11,
+            name: "agetty".into(),
+            exe: Some("/usr/sbin/agetty (deleted)".into()),
+            cmdline: None,
+            guest_id: None,
+            flags: vec!["deleted_exe".into()],
+        };
+        let host_tmp = ProcessHint {
+            pid: 12,
+            name: "x".into(),
+            exe: Some("/tmp/x (deleted)".into()),
+            cmdline: None,
+            guest_id: None,
+            flags: vec!["deleted_exe".into()],
+        };
+        let guest = ProcessHint {
+            pid: 13,
+            name: "agetty".into(),
+            exe: Some("/usr/sbin/agetty (deleted)".into()),
+            cmdline: None,
+            guest_id: Some("g1".into()),
+            flags: vec!["deleted_exe".into()],
+        };
+        let g = sample_guest(false);
+        assert!(review_process(None, None, &host_sys, true)
+            .iter()
+            .all(|f| f.rule_key != "process.deleted_exe"));
+        assert!(review_process(None, None, &host_tmp, true)
+            .iter()
+            .any(|f| f.rule_key == "process.deleted_exe"));
+        assert!(review_process(Some(&g), None, &guest, false)
+            .iter()
+            .any(|f| f.rule_key == "process.deleted_exe"));
     }
 
     #[test]

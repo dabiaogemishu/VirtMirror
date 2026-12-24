@@ -458,13 +458,12 @@ fn read_conntrack(fixtures: Option<&Path>) -> (Vec<String>, Option<String>, Opti
             return (cap_lines(&text), Some(path.into()), None);
         }
     }
-    if let Ok(out) = std::process::Command::new("conntrack")
-        .args(["-L"])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            return (cap_lines(&text), Some("conntrack -L".into()), None);
+    for bin in ["conntrack", "/usr/sbin/conntrack", "/sbin/conntrack"] {
+        if let Ok(out) = std::process::Command::new(bin).args(["-L"]).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                return (cap_lines(&text), Some(format!("{bin} -L")), None);
+            }
         }
     }
     (
