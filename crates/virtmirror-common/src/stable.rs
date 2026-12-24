@@ -48,16 +48,109 @@ fn skip_number(s: &str) -> Option<&str> {
     }
 }
 
+/// Linux ephemeral UDP sockets, including systemd-timesyncd, are runtime churn.
+pub fn ephemeral_udp_port(protocol: &str, port: u16) -> bool {
+    protocol.to_ascii_lowercase().starts_with("udp") && port >= 32768
+}
+
+/// Normalize a firewall expression for configuration identity.
+/// Packet counters and Docker bridge container addresses are runtime state.
+pub fn stable_firewall_identity(expr: &str) -> String {
+    normalize_docker_addrs(&stable_firewall_expr(expr))
+}
+
+fn normalize_docker_addrs(expr: &str) -> String {
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0;
+    while i < expr.len() {
+        if let Some((end, _)) = docker_addr_at(expr, i) {
+            out.push_str("<docker-addr>");
+            i = end;
+        } else {
+            let ch = expr[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn docker_addr_at(expr: &str, start: usize) -> Option<(usize, ())> {
+    let rest = &expr[start..];
+    let mut parts = rest.splitn(4, '.');
+    let a = parts.next()?;
+    let b = parts.next()?;
+    let c = parts.next()?;
+    let d = parts.next()?;
+    let d_digits: String = d.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if a.is_empty()
+        || b.is_empty()
+        || c.is_empty()
+        || d_digits.is_empty()
+        || !a.chars().all(|ch| ch.is_ascii_digit())
+        || !b.chars().all(|ch| ch.is_ascii_digit())
+        || !c.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    if start > 0 {
+        let prev = expr.as_bytes()[start - 1];
+        if prev.is_ascii_digit() || prev == b'.' {
+            return None;
+        }
+    }
+    let octet = |s: &str| s.parse::<u8>().ok();
+    let (oa, ob) = (octet(a)?, octet(b)?);
+    octet(c)?;
+    octet(&d_digits)?;
+    // Docker's default address pools live in 172.16.0.0/12.
+    if oa != 172 || !(16..=31).contains(&ob) {
+        return None;
+    }
+    let consumed = a.len() + 1 + b.len() + 1 + c.len() + 1 + d_digits.len();
+    Some((start + consumed, ()))
+}
+
+fn stable_port_keys(ports: impl IntoIterator<Item = (String, String, u16)>) -> Vec<String> {
+    let mut keys: Vec<String> = ports
+        .into_iter()
+        .filter(|(protocol, _, port)| !ephemeral_udp_port(protocol, *port))
+        .map(|(protocol, address, port)| format!("{protocol}:{address}:{port}"))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn stable_fw_keys(rules: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut keys: Vec<String> = rules
+        .into_iter()
+        .map(|r| stable_firewall_identity(&r))
+        .collect();
+    keys.sort();
+    keys
+}
+
 /// Hash only the stable host configuration carried by a snapshot.
 pub fn stable_inventory_hash(snap: &HostSnapshot) -> String {
+    let mut guests: Vec<_> = snap
+        .guests
+        .iter()
+        .map(|g| {
+            serde_json::json!({
+                "id": g.id,
+                "hash": g.raw_config_hash,
+                "status": g.status.as_str(),
+            })
+        })
+        .collect();
+    guests.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     let hash_input = serde_json::json!({
-        "guests": snap.guests.iter().map(|g| serde_json::json!({
-            "id": g.id,
-            "hash": g.raw_config_hash,
-            "status": g.status.as_str(),
-        })).collect::<Vec<_>>(),
-        "ports": snap.listening_ports.iter().map(|p| format!("{}:{}:{}", p.protocol, p.address, p.port)).collect::<Vec<_>>(),
-        "fw": snap.firewall_rules.iter().map(|r| stable_firewall_expr(&r.expression)).collect::<Vec<_>>(),
+        "guests": guests,
+        "ports": stable_port_keys(snap.listening_ports.iter().map(|p| {
+            (p.protocol.clone(), p.address.clone(), p.port)
+        })),
+        "fw": stable_fw_keys(snap.firewall_rules.iter().map(|r| r.expression.clone())),
     });
     hash_json(&hash_input)
 }
@@ -78,19 +171,27 @@ pub fn stable_inventory_hash_json(raw: &str) -> Option<String> {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let mut guest_keys: Vec<_> = guests
+        .iter()
+        .map(|g| {
+            serde_json::json!({
+                "id": g.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                "hash": g.get("raw_config_hash").and_then(|v| v.as_str()).unwrap_or(""),
+                "status": g.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+            })
+        })
+        .collect();
+    guest_keys.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     let hash_input = serde_json::json!({
-        "guests": guests.iter().map(|g| serde_json::json!({
-            "id": g.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-            "hash": g.get("raw_config_hash").and_then(|v| v.as_str()).unwrap_or(""),
-            "status": g.get("status").and_then(|v| v.as_str()).unwrap_or(""),
-        })).collect::<Vec<_>>(),
-        "ports": ports.iter().map(|p| format!(
-            "{}:{}:{}",
-            p.get("protocol").and_then(|v| v.as_str()).unwrap_or(""),
-            p.get("address").and_then(|v| v.as_str()).unwrap_or(""),
-            p.get("port").and_then(|v| v.as_u64()).unwrap_or(0)
-        )).collect::<Vec<_>>(),
-        "fw": rules.iter().map(|r| stable_firewall_expr(r.get("expression").and_then(|v| v.as_str()).unwrap_or(""))).collect::<Vec<_>>(),
+        "guests": guest_keys,
+        "ports": stable_port_keys(ports.iter().map(|p| (
+            p.get("protocol").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            p.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+        ))),
+        "fw": stable_fw_keys(rules.iter().map(|r| {
+            r.get("expression").and_then(|v| v.as_str()).unwrap_or("").to_string()
+        })),
     });
     Some(hash_json(&hash_input))
 }
@@ -105,5 +206,18 @@ mod tests {
         let b = stable_firewall_expr("tcp dport 22 counter packets 99 bytes 12000 accept");
         assert_eq!(a, b);
         assert_eq!(a, "tcp dport 22 accept");
+    }
+
+    #[test]
+    fn ignores_ephemeral_udp_and_docker_address_churn() {
+        assert!(ephemeral_udp_port("udp", 41234));
+        assert!(!ephemeral_udp_port("tcp", 41234));
+        assert!(!ephemeral_udp_port("udp", 123));
+        let a = stable_firewall_identity("ip saddr 172.17.0.2 counter packets 3 bytes 9 accept");
+        let b = stable_firewall_identity("ip saddr 172.17.0.3 counter packets 8 bytes 90 accept");
+        assert_eq!(a, b);
+        assert!(a.contains("<docker-addr>"));
+        let kept = stable_firewall_identity("ip saddr 10.120.0.114 accept");
+        assert!(kept.contains("10.120.0.114"));
     }
 }

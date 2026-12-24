@@ -191,7 +191,47 @@ CREATE TABLE IF NOT EXISTS host_traffic (
         )?;
         crate::ai::migrate_ai(&conn)?;
         Self::dedupe_history(&conn)?;
-        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        Self::collapse_duplicate_hosts(&conn)?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+        Ok(())
+    }
+
+    /// Keep one active registration per hostname. The registration that reported
+    /// most recently stays; older duplicates are revoked without touching it.
+    fn collapse_duplicate_hosts(conn: &Connection) -> Result<()> {
+        let hostnames: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT hostname FROM agents WHERE revoked_at IS NULL GROUP BY hostname HAVING COUNT(*) > 1",
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let now = Utc::now().to_rfc3339();
+        for hostname in hostnames {
+            let ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM agents
+                      WHERE hostname=?1 AND revoked_at IS NULL
+                      ORDER BY COALESCE(last_seen_at, enrolled_at) DESC, enrolled_at DESC",
+                )?;
+                let rows = stmt.query_map(params![hostname], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for stale in ids.into_iter().skip(1) {
+                conn.execute(
+                    "UPDATE agents SET revoked_at=?1 WHERE id=?2 AND revoked_at IS NULL",
+                    params![now, stale],
+                )?;
+                conn.execute(
+                    "UPDATE guests SET deleted_at=?1 WHERE agent_id=?2 AND deleted_at IS NULL",
+                    params![now, stale],
+                )?;
+                conn.execute(
+                    "UPDATE findings SET resolved_at=?1 WHERE agent_id=?2 AND resolved_at IS NULL",
+                    params![now, stale],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -486,6 +526,8 @@ DELETE FROM findings
         let tx = conn.unchecked_transaction()?;
         let now = Utc::now().to_rfc3339();
         let snap_json = serde_json::to_string(snapshot)?;
+        // Recompute on the master so an older agent cannot reintroduce volatile hashes.
+        let inventory_hash = virtmirror_common::stable_inventory_hash(snapshot);
 
         tx.execute(
             "UPDATE agents SET last_seen_at=?1, hostname=?2, agent_version=?3, inventory_hash=?4,
@@ -494,7 +536,7 @@ DELETE FROM findings
                 now,
                 snapshot.hostname,
                 snapshot.agent_version,
-                snapshot.inventory_hash,
+                inventory_hash,
                 snapshot.has_incus as i64,
                 snapshot.has_libvirt as i64,
                 snapshot.has_qemu as i64,
@@ -511,10 +553,10 @@ DELETE FROM findings
                 |r| r.get(0),
             )
             .optional()?;
-        if prev_host_hash.as_deref() != Some(snapshot.inventory_hash.as_str()) {
+        if prev_host_hash.as_deref() != Some(inventory_hash.as_str()) {
             tx.execute(
                 "INSERT INTO config_snapshots(agent_id, guest_id, config_hash, snapshot_json, created_at) VALUES(?1,NULL,?2,?3,?4)",
-                params![agent_id, snapshot.inventory_hash, snap_json, now],
+                params![agent_id, inventory_hash, snap_json, now],
             )?;
         }
 
@@ -767,7 +809,9 @@ DELETE FROM findings
              FROM guests WHERE deleted_at IS NULL AND agent_id=?1 ORDER BY name"
         } else {
             "SELECT agent_id, guest_id, name, project, kind, status, autostart, config_hash, capability, capability_note, record_json, last_seen_at
-             FROM guests WHERE deleted_at IS NULL ORDER BY name"
+             FROM guests WHERE deleted_at IS NULL
+               AND agent_id IN (SELECT id FROM agents WHERE revoked_at IS NULL)
+             ORDER BY name"
         };
         let mut stmt = conn.prepare(sql)?;
         let map_row = |r: &rusqlite::Row| -> rusqlite::Result<serde_json::Value> {
@@ -806,7 +850,9 @@ DELETE FROM findings
         let conn = self.conn.lock().unwrap();
         let sql = if open_only {
             "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at, category, evidence_json, review_status, review_note, reviewed_at
-             FROM findings WHERE resolved_at IS NULL ORDER BY detected_at DESC LIMIT 800"
+             FROM findings WHERE resolved_at IS NULL
+               AND agent_id IN (SELECT id FROM agents WHERE revoked_at IS NULL)
+             ORDER BY detected_at DESC LIMIT 800"
         } else {
             "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at, category, evidence_json, review_status, review_note, reviewed_at
              FROM findings ORDER BY detected_at DESC LIMIT 800"
@@ -878,17 +924,20 @@ DELETE FROM findings
             |r| r.get(0),
         )?;
         let guests: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM guests WHERE deleted_at IS NULL",
+            "SELECT COUNT(*) FROM guests WHERE deleted_at IS NULL
+               AND agent_id IN (SELECT id FROM agents WHERE revoked_at IS NULL)",
             [],
             |r| r.get(0),
         )?;
         let findings: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM findings WHERE resolved_at IS NULL",
+            "SELECT COUNT(*) FROM findings WHERE resolved_at IS NULL
+               AND agent_id IN (SELECT id FROM agents WHERE revoked_at IS NULL)",
             [],
             |r| r.get(0),
         )?;
         let critical: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM findings WHERE resolved_at IS NULL AND severity IN ('high','critical')",
+            "SELECT COUNT(*) FROM findings WHERE resolved_at IS NULL AND severity IN ('high','critical')
+               AND agent_id IN (SELECT id FROM agents WHERE revoked_at IS NULL)",
             [],
             |r| r.get(0),
         )?;
@@ -1115,7 +1164,8 @@ DELETE FROM findings
         let mut v = self.dashboard_stats()?;
         let conn = self.conn.lock().unwrap();
         let pending: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM findings WHERE resolved_at IS NULL AND IFNULL(review_status,'pending')='pending'",
+            "SELECT COUNT(*) FROM findings WHERE resolved_at IS NULL AND IFNULL(review_status,'pending')='pending'
+               AND agent_id IN (SELECT id FROM agents WHERE revoked_at IS NULL)",
             [],
             |r| r.get(0),
         )?;
@@ -1373,5 +1423,40 @@ mod tests {
             )
             .unwrap();
         assert!(revoked.is_some());
+    }
+
+    #[test]
+    fn startup_keeps_the_registration_that_reported_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.migrate().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO agents(id, secret_hash, hostname, enrolled_at, last_seen_at)
+                 VALUES('agt_old','s','vm-2','2026-12-24T09:00:00Z','2026-12-24T09:39:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agents(id, secret_hash, hostname, enrolled_at, last_seen_at)
+                 VALUES('agt_new','s','vm-2','2026-12-24T09:40:00Z','2026-12-24T10:10:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO guests(agent_id, guest_id, name, kind, status, config_hash, capability, record_json, first_seen_at, last_seen_at)
+                 VALUES('agt_new','g1','u24','incus_lxc','running','h','collected','{}','2026-12-24T10:10:00Z','2026-12-24T10:10:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        db.migrate().unwrap();
+        let listed = db.list_agents().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], "agt_new");
+        let guests = db.list_guests(None).unwrap();
+        assert_eq!(guests.len(), 1);
+        assert_eq!(guests[0]["agent_id"], "agt_new");
     }
 }
