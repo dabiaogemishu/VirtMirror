@@ -28,10 +28,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/login", post(login))
         .route("/api/dashboard", get(dashboard))
         .route("/api/agents", get(list_agents))
+        .route("/api/agents/{id}", get(agent_detail))
         .route("/api/agents/{id}/revoke", post(revoke_agent))
         .route("/api/guests", get(list_guests))
+        .route("/api/guests/{agent_id}/{guest_id}", get(guest_detail))
+        .route("/api/traffic", get(list_traffic))
         .route("/api/findings", get(list_findings))
+        .route("/api/findings/{id}/review", post(review_finding))
         .route("/api/changes", get(list_changes))
+        .route("/api/rules", get(list_rules))
         .route("/api/enroll/token", post(create_enroll_token))
         .route("/api/enroll", post(enroll_agent))
         .route("/api/agent/ingest", post(ingest))
@@ -97,7 +102,7 @@ async fn dashboard(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = require_admin(&st, &headers).await {
         return r;
     }
-    match st.db.dashboard_stats() {
+    match st.db.dashboard_stats_ext() {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -162,6 +167,91 @@ async fn list_findings(
     match st.db.list_findings(q.open.unwrap_or(true)) {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn agent_detail(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    let agents = match st.db.list_agents() {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(agent) = agents
+        .into_iter()
+        .find(|a| a.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))
+    else {
+        return (StatusCode::NOT_FOUND, "Agent 不存在").into_response();
+    };
+    let guests = st.db.list_guests(Some(&id)).unwrap_or_default();
+    let traffic = st.db.host_traffic(&id).ok().flatten();
+    Json(serde_json::json!({
+        "agent": agent,
+        "guests": guests,
+        "host_traffic": traffic,
+    }))
+    .into_response()
+}
+
+async fn guest_detail(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((agent_id, guest_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.guest_detail(&agent_id, &guest_id) {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "实例不存在").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn list_traffic(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GuestsQuery>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.list_traffic(q.agent_id.as_deref()) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn list_rules(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    Json(review::catalog()).into_response()
+}
+
+#[derive(Deserialize)]
+struct FindingReviewReq {
+    status: String,
+    note: Option<String>,
+}
+
+async fn review_finding(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<FindingReviewReq>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.review_finding(id, &req.status, req.note.as_deref()) {
+        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
 

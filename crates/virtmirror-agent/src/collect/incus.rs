@@ -66,6 +66,8 @@ pub fn collect(fixtures: Option<&Path>) -> Result<Vec<GuestRecord>> {
                     capability: Capability::CollectionFailed,
                     capability_note: Some(format!("{e:#}")),
                     collected_at: Utc::now(),
+                    rx_bytes: None,
+                    tx_bytes: None,
                 });
             }
         }
@@ -153,6 +155,9 @@ fn parse_instance(
     }
 
     let mut nics = Vec::new();
+    let mut rx_bytes = 0u64;
+    let mut tx_bytes = 0u64;
+    let mut saw_counters = false;
     let mut disks = Vec::new();
     let mut mounts = Vec::new();
     let mut passthrough = Vec::new();
@@ -223,6 +228,19 @@ fn parse_instance(
                                     } else if family == "inet6" {
                                         ipv6.push(addr.to_string());
                                     }
+                                }
+                            }
+                            if let Some(counters) = iface.get("counters") {
+                                if let Some(v) =
+                                    counters.get("bytes_received").and_then(|x| x.as_u64())
+                                {
+                                    rx_bytes = rx_bytes.saturating_add(v);
+                                    saw_counters = true;
+                                }
+                                if let Some(v) = counters.get("bytes_sent").and_then(|x| x.as_u64())
+                                {
+                                    tx_bytes = tx_bytes.saturating_add(v);
+                                    saw_counters = true;
                                 }
                             }
                         }
@@ -384,6 +402,8 @@ fn parse_instance(
         capability: Capability::Collected,
         capability_note: None,
         collected_at: Utc::now(),
+        rx_bytes: saw_counters.then_some(rx_bytes),
+        tx_bytes: saw_counters.then_some(tx_bytes),
     })
 }
 

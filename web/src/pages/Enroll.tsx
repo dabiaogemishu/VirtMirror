@@ -19,7 +19,7 @@ export default function Enroll() {
   }
   return (
     <div>
-      <h2>接入安装</h2>
+      <div className="page-head"><div><h2>接入安装</h2><p className="muted">生成一次性命令，在宿主机执行。Agent 主动出站，无需新开入站端口。</p></div></div>
       <div className="panel">
         <div className="form-row"><label>备注（可选）</label><input value={label} onChange={e => setLabel(e.target.value)} placeholder="例如：生产 Incus 节点 A" /></div>
         <button onClick={create}>生成一次性安装命令</button>

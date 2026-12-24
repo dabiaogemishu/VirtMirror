@@ -1,7 +1,9 @@
 mod host;
 mod incus;
 mod libvirt;
+mod processes;
 mod qemu;
+mod traffic;
 
 use anyhow::Result;
 use chrono::Utc;
@@ -73,6 +75,8 @@ pub fn collect_host(fixtures: Option<&Path>) -> Result<HostSnapshot> {
 
     let listening_ports = host::listening_ports().unwrap_or_default();
     let firewall_rules = host::firewall_rules(fixtures).unwrap_or_default();
+    let mut traffic = traffic::collect_traffic(&mut guests, fixtures);
+    processes::attach_processes(&guests, &mut traffic, fixtures);
 
     let hostname = std::fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
@@ -87,6 +91,14 @@ pub fn collect_host(fixtures: Option<&Path>) -> Result<HostSnapshot> {
         })).collect::<Vec<_>>(),
         "ports": listening_ports.iter().map(|p| format!("{}:{}:{}", p.protocol, p.address, p.port)).collect::<Vec<_>>(),
         "fw": firewall_rules.iter().map(|r| &r.expression).collect::<Vec<_>>(),
+        "traffic": traffic.guests.iter().map(|g| serde_json::json!({
+            "id": g.guest_id,
+            "n": g.connection_total,
+            "src": g.source_ips.iter().map(|i| &i.ip).collect::<Vec<_>>(),
+            "dst": g.dest_ips.iter().map(|i| &i.ip).collect::<Vec<_>>(),
+            "rx": g.rx_bytes,
+            "tx": g.tx_bytes,
+        })).collect::<Vec<_>>(),
     });
     let inventory_hash = hash_json(&hash_input);
 
@@ -108,5 +120,6 @@ pub fn collect_host(fixtures: Option<&Path>) -> Result<HostSnapshot> {
         inventory_complete,
         inventory_errors,
         inventory_hash,
+        traffic,
     })
 }

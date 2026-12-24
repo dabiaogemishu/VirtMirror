@@ -1,10 +1,11 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use virtmirror_common::{
-    sha256_hex, AgentCapabilities, ChangeEvent, Finding, GuestRecord, HostSnapshot, Severity,
+    sha256_hex, AgentCapabilities, ChangeEvent, Finding, GuestRecord, HostSnapshot, IpObservation,
 };
 
 pub struct Db {
@@ -115,7 +116,12 @@ CREATE TABLE IF NOT EXISTS findings (
   expected TEXT,
   actual TEXT,
   detected_at TEXT NOT NULL,
-  resolved_at TEXT
+  resolved_at TEXT,
+  category TEXT,
+  evidence_json TEXT,
+  review_status TEXT,
+  review_note TEXT,
+  reviewed_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS changes (
@@ -143,10 +149,42 @@ CREATE INDEX IF NOT EXISTS idx_findings_agent ON findings(agent_id, resolved_at)
 CREATE INDEX IF NOT EXISTS idx_changes_agent ON changes(agent_id, detected_at);
 CREATE INDEX IF NOT EXISTS idx_nonces_used ON nonces(used_at);
 CREATE INDEX IF NOT EXISTS idx_snapshots_agent ON config_snapshots(agent_id, created_at);
+
+CREATE TABLE IF NOT EXISTS guest_traffic (
+  agent_id TEXT NOT NULL,
+  guest_id TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (agent_id, guest_id)
+);
+
+CREATE TABLE IF NOT EXISTS ip_observations (
+  agent_id TEXT NOT NULL,
+  guest_id TEXT NOT NULL,
+  direction TEXT NOT NULL,
+  ip TEXT NOT NULL,
+  scope TEXT,
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  PRIMARY KEY (agent_id, guest_id, direction, ip)
+);
+
+CREATE TABLE IF NOT EXISTS host_traffic (
+  agent_id TEXT PRIMARY KEY,
+  snapshot_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 "#,
         )?;
+        // Additive columns for upgrades from 1.0.x
+        let _ = conn.execute("ALTER TABLE findings ADD COLUMN category TEXT", []);
+        let _ = conn.execute("ALTER TABLE findings ADD COLUMN evidence_json TEXT", []);
+        let _ = conn.execute("ALTER TABLE findings ADD COLUMN review_status TEXT", []);
+        let _ = conn.execute("ALTER TABLE findings ADD COLUMN review_note TEXT", []);
+        let _ = conn.execute("ALTER TABLE findings ADD COLUMN reviewed_at TEXT", []);
         conn.execute(
-            "INSERT OR IGNORE INTO schema_meta(key, value) VALUES('version', '1')",
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('version', '2')",
             [],
         )?;
         crate::ai::migrate_ai(&conn)?;
@@ -491,15 +529,44 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_agent ON config_snapshots(agent_id, cre
             }
         }
 
-        // Resolve previous open findings for this agent, then insert new ones
+        // Preserve human review for the same rule+guest across snapshots.
+        let mut prior_reviews: BTreeMap<
+            (String, String),
+            (String, Option<String>, Option<String>),
+        > = BTreeMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT guest_id, rule_key, review_status, review_note, reviewed_at FROM findings
+                 WHERE agent_id=?1 AND resolved_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![agent_id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?
+                        .unwrap_or_else(|| "pending".into()),
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (gid, key, status, note, at) = row?;
+                prior_reviews.insert((gid, key), (status, note, at));
+            }
+        }
         tx.execute(
             "UPDATE findings SET resolved_at=?1 WHERE agent_id=?2 AND resolved_at IS NULL",
             params![now, agent_id],
         )?;
         for f in findings {
+            let key = (f.guest_id.clone().unwrap_or_default(), f.rule_key.clone());
+            let (status, note, reviewed_at) = prior_reviews
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| ("pending".into(), None, None));
             tx.execute(
-                "INSERT INTO findings(agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO findings(agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, category, evidence_json, review_status, review_note, reviewed_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 params![
                     agent_id,
                     f.guest_id,
@@ -511,10 +578,17 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_agent ON config_snapshots(agent_id, cre
                     f.detail,
                     f.expected,
                     f.actual,
-                    f.detected_at.to_rfc3339()
+                    f.detected_at.to_rfc3339(),
+                    f.category,
+                    f.evidence.as_ref().map(|v| v.to_string()),
+                    status,
+                    note,
+                    reviewed_at
                 ],
             )?;
         }
+
+        self.persist_traffic_tx(&tx, agent_id, snapshot, &now)?;
 
         for c in changes {
             tx.execute(
@@ -638,14 +712,15 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_agent ON config_snapshots(agent_id, cre
     pub fn list_findings(&self, open_only: bool) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
         let sql = if open_only {
-            "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at
-             FROM findings WHERE resolved_at IS NULL ORDER BY detected_at DESC LIMIT 500"
+            "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at, category, evidence_json, review_status, review_note, reviewed_at
+             FROM findings WHERE resolved_at IS NULL ORDER BY detected_at DESC LIMIT 800"
         } else {
-            "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at
-             FROM findings ORDER BY detected_at DESC LIMIT 500"
+            "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at, category, evidence_json, review_status, review_note, reviewed_at
+             FROM findings ORDER BY detected_at DESC LIMIT 800"
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| {
+            let ev: Option<String> = r.get(14)?;
             Ok(serde_json::json!({
                 "id": r.get::<_, i64>(0)?,
                 "agent_id": r.get::<_, String>(1)?,
@@ -660,6 +735,11 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_agent ON config_snapshots(agent_id, cre
                 "actual": r.get::<_, Option<String>>(10)?,
                 "detected_at": r.get::<_, String>(11)?,
                 "resolved_at": r.get::<_, Option<String>>(12)?,
+                "category": r.get::<_, Option<String>>(13)?,
+                "evidence": ev.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+                "review_status": r.get::<_, Option<String>>(15)?.unwrap_or_else(|| "pending".into()),
+                "review_note": r.get::<_, Option<String>>(16)?,
+                "reviewed_at": r.get::<_, Option<String>>(17)?,
             }))
         })?;
         let mut out = Vec::new();
@@ -757,6 +837,247 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_agent ON config_snapshots(agent_id, cre
             params![cutoff],
         )? as u64;
         n += conn.execute("DELETE FROM nonces WHERE used_at < ?1", params![cutoff])? as u64;
+        let ip_cut = (Utc::now() - Duration::days(7)).to_rfc3339();
+        n += conn.execute(
+            "DELETE FROM ip_observations WHERE last_seen < ?1",
+            params![ip_cut],
+        )? as u64;
         Ok(n)
     }
+
+    fn persist_traffic_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        snapshot: &HostSnapshot,
+        now: &str,
+    ) -> Result<()> {
+        let host_json = serde_json::to_string(&snapshot.traffic)?;
+        tx.execute(
+            "INSERT INTO host_traffic(agent_id, snapshot_json, updated_at) VALUES(?1,?2,?3)
+             ON CONFLICT(agent_id) DO UPDATE SET snapshot_json=excluded.snapshot_json, updated_at=excluded.updated_at",
+            params![agent_id, host_json, now],
+        )?;
+        for g in &snapshot.traffic.guests {
+            let rec = serde_json::to_string(g)?;
+            tx.execute(
+                "INSERT INTO guest_traffic(agent_id, guest_id, snapshot_json, updated_at) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(agent_id, guest_id) DO UPDATE SET snapshot_json=excluded.snapshot_json, updated_at=excluded.updated_at",
+                params![agent_id, g.guest_id, rec, now],
+            )?;
+            merge_ips(tx, agent_id, &g.guest_id, "source", &g.source_ips, now)?;
+            merge_ips(tx, agent_id, &g.guest_id, "dest", &g.dest_ips, now)?;
+            prune_ips(tx, agent_id, &g.guest_id, "source")?;
+            prune_ips(tx, agent_id, &g.guest_id, "dest")?;
+        }
+        Ok(())
+    }
+
+    pub fn list_traffic(&self, agent_id: Option<&str>) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if agent_id.is_some() {
+            "SELECT t.agent_id, t.guest_id, t.snapshot_json, t.updated_at, g.name, g.kind, g.status
+             FROM guest_traffic t LEFT JOIN guests g ON g.agent_id=t.agent_id AND g.guest_id=t.guest_id
+             WHERE t.agent_id=?1 ORDER BY g.name"
+        } else {
+            "SELECT t.agent_id, t.guest_id, t.snapshot_json, t.updated_at, g.name, g.kind, g.status
+             FROM guest_traffic t LEFT JOIN guests g ON g.agent_id=t.agent_id AND g.guest_id=t.guest_id
+             ORDER BY g.name"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row| -> rusqlite::Result<serde_json::Value> {
+            let snap: String = r.get(2)?;
+            let traffic: serde_json::Value =
+                serde_json::from_str(&snap).unwrap_or(serde_json::Value::Null);
+            Ok(serde_json::json!({
+                "agent_id": r.get::<_, String>(0)?,
+                "guest_id": r.get::<_, String>(1)?,
+                "updated_at": r.get::<_, String>(3)?,
+                "name": r.get::<_, Option<String>>(4)?,
+                "kind": r.get::<_, Option<String>>(5)?,
+                "status": r.get::<_, Option<String>>(6)?,
+                "traffic": traffic,
+            }))
+        };
+        let mut out = Vec::new();
+        if let Some(aid) = agent_id {
+            for row in stmt.query_map(params![aid], map_row)? {
+                out.push(row?);
+            }
+        } else {
+            for row in stmt.query_map([], map_row)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn guest_detail(
+        &self,
+        agent_id: &str,
+        guest_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let rec: Option<(String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT name, kind, status, record_json, last_seen_at FROM guests WHERE agent_id=?1 AND guest_id=?2",
+                params![agent_id, guest_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((name, kind, status, record_json, last_seen)) = rec else {
+            return Ok(None);
+        };
+        let traffic_json: Option<String> = conn
+            .query_row(
+                "SELECT snapshot_json FROM guest_traffic WHERE agent_id=?1 AND guest_id=?2",
+                params![agent_id, guest_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut ip_stmt = conn.prepare(
+            "SELECT direction, ip, scope, hit_count, first_seen, last_seen FROM ip_observations
+             WHERE agent_id=?1 AND guest_id=?2 ORDER BY last_seen DESC LIMIT 200",
+        )?;
+        let ips: Vec<serde_json::Value> = ip_stmt
+            .query_map(params![agent_id, guest_id], |r| {
+                Ok(serde_json::json!({
+                    "direction": r.get::<_, String>(0)?,
+                    "ip": r.get::<_, String>(1)?,
+                    "scope": r.get::<_, Option<String>>(2)?,
+                    "hit_count": r.get::<_, i64>(3)?,
+                    "first_seen": r.get::<_, String>(4)?,
+                    "last_seen": r.get::<_, String>(5)?,
+                }))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        let findings: Vec<serde_json::Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, rule_key, severity, title, detail, category, review_status, detected_at
+                 FROM findings WHERE agent_id=?1 AND guest_id=?2 AND resolved_at IS NULL ORDER BY id DESC LIMIT 80",
+            )?;
+            let rows = stmt.query_map(params![agent_id, guest_id], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "rule_key": r.get::<_, String>(1)?,
+                    "severity": r.get::<_, String>(2)?,
+                    "title": r.get::<_, String>(3)?,
+                    "detail": r.get::<_, String>(4)?,
+                    "category": r.get::<_, Option<String>>(5)?,
+                    "review_status": r.get::<_, Option<String>>(6)?,
+                    "detected_at": r.get::<_, String>(7)?,
+                }))
+            })?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        Ok(Some(serde_json::json!({
+            "agent_id": agent_id,
+            "guest_id": guest_id,
+            "name": name,
+            "kind": kind,
+            "status": status,
+            "last_seen_at": last_seen,
+            "record": serde_json::from_str::<serde_json::Value>(&record_json).unwrap_or(serde_json::Value::Null),
+            "traffic": traffic_json.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+            "ip_history": ips,
+            "findings": findings,
+        })))
+    }
+
+    pub fn host_traffic(&self, agent_id: &str) -> Result<Option<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT snapshot_json, updated_at FROM host_traffic WHERE agent_id=?1",
+                params![agent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(s, t)| {
+            serde_json::json!({
+                "updated_at": t,
+                "traffic": serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null),
+            })
+        }))
+    }
+
+    pub fn review_finding(&self, id: i64, status: &str, note: Option<&str>) -> Result<()> {
+        let allowed = ["pending", "confirmed", "false_positive", "accepted"];
+        if !allowed.contains(&status) {
+            anyhow::bail!("无效复核状态");
+        }
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE findings SET review_status=?1, review_note=?2, reviewed_at=?3 WHERE id=?4",
+            params![status, note, Utc::now().to_rfc3339(), id],
+        )?;
+        if n == 0 {
+            anyhow::bail!("发现不存在");
+        }
+        Ok(())
+    }
+
+    pub fn dashboard_stats_ext(&self) -> Result<serde_json::Value> {
+        let mut v = self.dashboard_stats()?;
+        let conn = self.conn.lock().unwrap();
+        let pending: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM findings WHERE resolved_at IS NULL AND IFNULL(review_status,'pending')='pending'",
+            [],
+            |r| r.get(0),
+        )?;
+        let traffic_hosts: i64 =
+            conn.query_row("SELECT COUNT(*) FROM host_traffic", [], |r| r.get(0))?;
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("pending_reviews".into(), serde_json::json!(pending));
+            obj.insert("traffic_hosts".into(), serde_json::json!(traffic_hosts));
+        }
+        Ok(v)
+    }
+}
+
+fn merge_ips(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+    guest_id: &str,
+    direction: &str,
+    ips: &[IpObservation],
+    now: &str,
+) -> Result<()> {
+    for ip in ips {
+        tx.execute(
+            "INSERT INTO ip_observations(agent_id, guest_id, direction, ip, scope, hit_count, first_seen, last_seen)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?7)
+             ON CONFLICT(agent_id, guest_id, direction, ip) DO UPDATE SET
+               hit_count=hit_count+excluded.hit_count,
+               last_seen=excluded.last_seen,
+               scope=excluded.scope",
+            params![
+                agent_id,
+                guest_id,
+                direction,
+                ip.ip,
+                ip.scope,
+                ip.count as i64,
+                now
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn prune_ips(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+    guest_id: &str,
+    direction: &str,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM ip_observations WHERE agent_id=?1 AND guest_id=?2 AND direction=?3 AND ip NOT IN (
+            SELECT ip FROM ip_observations WHERE agent_id=?1 AND guest_id=?2 AND direction=?3
+            ORDER BY last_seen DESC LIMIT 80
+         )",
+        params![agent_id, guest_id, direction],
+    )?;
+    Ok(())
 }

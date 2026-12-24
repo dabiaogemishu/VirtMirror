@@ -151,6 +151,8 @@ async fn run_loop(
             }
         };
 
+        // Full snapshot on inventory/traffic change. Heartbeat otherwise.
+        // Traffic is sampled at the same minute-level collect cycle; no extra polling loop.
         if snap.inventory_hash != last_hash {
             let batch_id = format!("batch_{}", uuid::Uuid::new_v4().simple());
             let report = virtmirror_common::AgentReport::FullSnapshot {

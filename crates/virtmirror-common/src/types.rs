@@ -187,6 +187,11 @@ pub struct GuestRecord {
     pub capability: Capability,
     pub capability_note: Option<String>,
     pub collected_at: DateTime<Utc>,
+    /// Cumulative NIC bytes if the hypervisor exposes cheap counters.
+    #[serde(default)]
+    pub rx_bytes: Option<u64>,
+    #[serde(default)]
+    pub tx_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -224,6 +229,83 @@ pub struct HostSnapshot {
     pub inventory_errors: Vec<String>,
     /// SHA-256 of canonical guest configs for change detection.
     pub inventory_hash: String,
+    /// Infrequent, bounded traffic / process snapshot. Absent on older agents.
+    #[serde(default)]
+    pub traffic: TrafficReport,
+}
+
+/// Host-level traffic collection result. Never fabricated when observation is impossible.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TrafficReport {
+    pub collected_at: Option<DateTime<Utc>>,
+    pub conntrack_available: bool,
+    pub conntrack_source: Option<String>,
+    pub truncated: bool,
+    pub lines_read: u32,
+    pub limitation: Option<String>,
+    pub guests: Vec<GuestTraffic>,
+    #[serde(default)]
+    pub host_processes: Vec<ProcessHint>,
+    #[serde(default)]
+    pub host_process_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GuestTraffic {
+    pub guest_id: String,
+    pub guest_name: String,
+    pub rx_bytes: Option<u64>,
+    pub tx_bytes: Option<u64>,
+    pub connection_total: u32,
+    pub tcp: u32,
+    pub udp: u32,
+    pub established: u32,
+    pub syn: u32,
+    pub source_ips: Vec<IpObservation>,
+    pub dest_ips: Vec<IpObservation>,
+    pub flows: Vec<FlowObservation>,
+    #[serde(default)]
+    pub processes: Vec<ProcessHint>,
+    pub traffic_capability: String,
+    pub traffic_note: Option<String>,
+    pub process_capability: String,
+    pub process_note: Option<String>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct IpObservation {
+    pub ip: String,
+    pub count: u32,
+    pub scope: String,
+    pub first_seen: Option<DateTime<Utc>>,
+    pub last_seen: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FlowObservation {
+    /// inbound | outbound | local
+    pub direction: String,
+    pub protocol: String,
+    pub local_ip: String,
+    pub local_port: u16,
+    pub remote_ip: String,
+    pub remote_port: u16,
+    pub state: String,
+    pub count: u32,
+    pub bytes: Option<u64>,
+    pub first_seen: Option<DateTime<Utc>>,
+    pub last_seen: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProcessHint {
+    pub pid: u32,
+    pub name: String,
+    pub exe: Option<String>,
+    pub cmdline: Option<String>,
+    pub guest_id: Option<String>,
+    pub flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +352,22 @@ pub struct Finding {
     pub expected: Option<String>,
     pub actual: Option<String>,
     pub detected_at: DateTime<Utc>,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub evidence: Option<serde_json::Value>,
+}
+
+/// Catalog entry for the deterministic rule engine (served to the UI).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleCatalogEntry {
+    pub rule_key: String,
+    pub category: String,
+    pub category_zh: String,
+    pub severity: Severity,
+    pub title: String,
+    pub explanation: String,
+    pub false_positive_note: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

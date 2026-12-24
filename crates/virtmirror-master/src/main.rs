@@ -98,6 +98,9 @@ async fn main() -> Result<()> {
     };
 
     db.ensure_admin(&cli.admin_user, &admin_pass)?;
+    if let Err(e) = db.compact_history(cfg.retention_days) {
+        tracing::warn!("启动时清理过期历史失败: {e:#}");
+    }
 
     let state = api::AppState {
         db: Arc::new(db),

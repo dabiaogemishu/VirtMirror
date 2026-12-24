@@ -1,0 +1,4 @@
+# pid|name|exe|guest_id|flags
+101|xmrig|/tmp/xmrig|web-lxc|tmp_exe,stratum_cmdline
+202|nginx|/usr/sbin/nginx||
+303|xray|/usr/local/bin/xray|web-lxc|
