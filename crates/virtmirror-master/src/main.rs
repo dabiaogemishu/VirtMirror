@@ -59,6 +59,7 @@ async fn main() -> Result<()> {
     let db_path = cli.data_dir.join("virtmirror.db");
     let db = Db::open(&db_path)?;
     db.migrate()?;
+    db.release_memory();
 
     let jwt_secret = cli
         .jwt_secret

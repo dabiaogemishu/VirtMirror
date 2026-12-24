@@ -441,6 +441,7 @@ async fn ingest(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
             if let Err(e) = st.db.mark_batch(&batch_id, &aid, &body_hash) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
             }
+            st.db.release_memory();
             Json(IngestResponse {
                 ok: true,
                 persisted: true,
@@ -577,8 +578,22 @@ if [[ "$GOT" != "$SHA" ]]; then
   echo "SHA256 校验失败: expected=$SHA got=$GOT"; exit 1
 fi
 echo "SHA256 校验通过"
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet virtmirror-agent.service; then
+  echo "检测到正在运行的 virtmirror-agent，先停止以便替换二进制"
+  systemctl stop virtmirror-agent.service || true
+fi
 install -m 0755 virtmirror-agent "$BIN_DIR/virtmirror-agent"
-"$BIN_DIR/virtmirror-agent" enroll --master "$MASTER" --token "$TOKEN" --data-dir "$DATA_DIR"
+KEEP_ENROLL=0
+if [[ -f "$DATA_DIR/config.json" ]]; then
+  OLD_MASTER=$(python3 -c "import json;print(json.load(open('$DATA_DIR/config.json')).get('master_url','').rstrip('/'))" 2>/dev/null || true)
+  if [[ "$OLD_MASTER" == "${{MASTER%/}}" ]]; then
+    KEEP_ENROLL=1
+    echo "保留已有 Agent 登记，避免同一宿主机重复注册"
+  fi
+fi
+if [[ "$KEEP_ENROLL" != "1" ]]; then
+  "$BIN_DIR/virtmirror-agent" enroll --master "$MASTER" --token "$TOKEN" --data-dir "$DATA_DIR"
+fi
 cat >/etc/systemd/system/virtmirror-agent.service <<'UNIT'
 [Unit]
 Description=VirtMirror Agent (照妖镜)
@@ -599,8 +614,9 @@ WantedBy=multi-user.target
 UNIT
 if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
   systemctl daemon-reload || true
-  systemctl enable --now virtmirror-agent.service || true
-  echo "已启动 systemd 服务 virtmirror-agent"
+  systemctl enable virtmirror-agent.service || true
+  systemctl restart virtmirror-agent.service || true
+  echo "已重启 systemd 服务 virtmirror-agent"
   systemctl show virtmirror-agent.service -p MemoryMax -p CPUQuotaInCorePercents -p ActiveState --no-pager || true
 else
   echo "当前环境无可用 systemd，请手动: virtmirror-agent run --data-dir $DATA_DIR"

@@ -19,7 +19,9 @@ impl Db {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
-             PRAGMA temp_store=MEMORY;",
+             PRAGMA temp_store=MEMORY;
+             PRAGMA cache_size=-2000;
+             PRAGMA mmap_size=0;",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -189,16 +191,49 @@ CREATE TABLE IF NOT EXISTS host_traffic (
         )?;
         crate::ai::migrate_ai(&conn)?;
         Self::dedupe_history(&conn)?;
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
         Ok(())
+    }
+
+    pub fn release_memory(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc_malloc_trim();
+        }
     }
 
     /// Collapse historical write amplification from earlier 1.0.2 candidates.
     fn dedupe_history(conn: &Connection) -> Result<()> {
+        // Older host snapshots hashed timestamps, counters and traffic, so identical
+        // configurations received a new hash every cycle. Recompute the stable hash
+        // from the stored JSON before collapsing duplicates.
+        let ids: Vec<i64> = {
+            let mut stmt =
+                conn.prepare("SELECT id FROM config_snapshots WHERE guest_id IS NULL")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in ids {
+            let raw: String = conn.query_row(
+                "SELECT snapshot_json FROM config_snapshots WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            if let Some(hash) = virtmirror_common::stable_inventory_hash_json(&raw) {
+                conn.execute(
+                    "UPDATE config_snapshots SET config_hash=?1 WHERE id=?2",
+                    params![hash, id],
+                )?;
+            }
+        }
         conn.execute_batch(
             r#"
 DELETE FROM config_snapshots
  WHERE id NOT IN (
-   SELECT MIN(id) FROM config_snapshots GROUP BY agent_id, IFNULL(guest_id, ''), config_hash
+   SELECT MAX(id) FROM config_snapshots GROUP BY agent_id, IFNULL(guest_id, ''), config_hash
  );
 DELETE FROM findings
  WHERE resolved_at IS NOT NULL
@@ -331,6 +366,11 @@ DELETE FROM findings
         // Enroll tokens remain hashed. Rename in a later migration if needed.
         let secret_hash = secret.clone();
         let conn = self.conn.lock().unwrap();
+        // A reinstall of the same host must not leave the previous registration active.
+        conn.execute(
+            "UPDATE agents SET revoked_at=?1 WHERE hostname=?2 AND revoked_at IS NULL",
+            params![Utc::now().to_rfc3339(), hostname],
+        )?;
         conn.execute(
             "INSERT INTO agents(id, secret_hash, hostname, agent_version, arch, os, has_incus, has_libvirt, has_qemu, enrolled_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -692,7 +732,7 @@ DELETE FROM findings
                     inventory_hash, last_seen_at, enrolled_at, revoked_at,
                     (SELECT COUNT(*) FROM guests g WHERE g.agent_id=agents.id AND g.deleted_at IS NULL) as guest_count,
                     (SELECT COUNT(*) FROM findings f WHERE f.agent_id=agents.id AND f.resolved_at IS NULL) as open_findings
-             FROM agents ORDER BY hostname",
+             FROM agents WHERE revoked_at IS NULL ORDER BY hostname",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(serde_json::json!({
@@ -1135,11 +1175,20 @@ fn prune_ips(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+unsafe fn libc_malloc_trim() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    let _ = malloc_trim(0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use virtmirror_common::{
-        Capability, GuestKind, GuestRecord, GuestStatus, HostSnapshot, Severity, TrafficReport,
+        AgentCapabilities, Capability, GuestKind, GuestRecord, GuestStatus, HostSnapshot, Severity,
+        TrafficReport,
     };
 
     fn guest(hash: &str) -> GuestRecord {
@@ -1240,5 +1289,89 @@ mod tests {
         assert_eq!(snaps, 2, "one host snapshot and one guest snapshot");
         assert_eq!(open, 1);
         assert_eq!(resolved, 0);
+    }
+
+    #[test]
+    fn collapses_host_snapshots_that_only_differed_by_volatile_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.migrate().unwrap();
+        let mut first = snap("old-volatile-1", "cfg");
+        first
+            .firewall_rules
+            .push(virtmirror_common::FirewallRuleSummary {
+                family: "ip".into(),
+                table: "filter".into(),
+                chain: "FORWARD".into(),
+                handle: None,
+                expression: "tcp dport 22 counter packets 1 bytes 10 accept".into(),
+                related_guest: None,
+            });
+        let mut second = first.clone();
+        second.collected_at = Utc::now() + Duration::seconds(30);
+        second.inventory_hash = "old-volatile-2".into();
+        second.firewall_rules[0].expression =
+            "tcp dport 22 counter packets 9 bytes 900 accept".into();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO agents(id, secret_hash, hostname, enrolled_at) VALUES('agt','s','h',?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+            for snap in [&first, &second] {
+                conn.execute(
+                    "INSERT INTO config_snapshots(agent_id, guest_id, config_hash, snapshot_json, created_at)
+                     VALUES('agt', NULL, ?1, ?2, ?3)",
+                    params![
+                        snap.inventory_hash,
+                        serde_json::to_string(snap).unwrap(),
+                        snap.collected_at.to_rfc3339()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        db.migrate().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let snaps: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM config_snapshots WHERE guest_id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(snaps, 1);
+    }
+
+    #[test]
+    fn reenroll_same_hostname_revokes_previous_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.migrate().unwrap();
+        let caps = AgentCapabilities {
+            has_incus: true,
+            has_libvirt: false,
+            has_qemu: false,
+        };
+        let (first, _) = db
+            .create_agent("same-host", "1.0.2", "x86_64", "linux", &caps)
+            .unwrap();
+        let (second, _) = db
+            .create_agent("same-host", "1.0.2", "x86_64", "linux", &caps)
+            .unwrap();
+        assert_ne!(first, second);
+        let listed = db.list_agents().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], second);
+        let conn = db.conn.lock().unwrap();
+        let revoked: Option<String> = conn
+            .query_row(
+                "SELECT revoked_at FROM agents WHERE id=?1",
+                params![first],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(revoked.is_some());
     }
 }

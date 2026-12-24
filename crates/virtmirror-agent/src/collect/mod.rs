@@ -8,7 +8,9 @@ mod traffic;
 use anyhow::Result;
 use chrono::Utc;
 use std::path::Path;
-use virtmirror_common::{hash_json, AgentCapabilities, HostSnapshot, AGENT_VERSION};
+use virtmirror_common::{
+    hash_json, stable_inventory_hash, AgentCapabilities, HostSnapshot, AGENT_VERSION,
+};
 
 pub fn detect_capabilities() -> AgentCapabilities {
     AgentCapabilities {
@@ -82,17 +84,7 @@ pub fn collect_host(fixtures: Option<&Path>) -> Result<HostSnapshot> {
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "unknown".into());
 
-    // Stable configuration hash: no timestamps, byte counters, firewall counters or traffic.
-    let hash_input = serde_json::json!({
-        "guests": guests.iter().map(|g| serde_json::json!({
-            "id": g.id,
-            "hash": g.raw_config_hash,
-            "status": g.status.as_str(),
-        })).collect::<Vec<_>>(),
-        "ports": listening_ports.iter().map(|p| format!("{}:{}:{}", p.protocol, p.address, p.port)).collect::<Vec<_>>(),
-        "fw": firewall_rules.iter().map(|r| stable_firewall_expr(&r.expression)).collect::<Vec<_>>(),
-    });
-    let inventory_hash = hash_json(&hash_input);
+    // inventory_hash is filled after the snapshot is assembled.
     let traffic_hash = hash_json(&serde_json::json!({
         "guests": traffic.guests.iter().map(|g| serde_json::json!({
             "id": g.guest_id,
@@ -111,7 +103,7 @@ pub fn collect_host(fixtures: Option<&Path>) -> Result<HostSnapshot> {
         inventory_complete = false;
     }
 
-    Ok(HostSnapshot {
+    let mut snap = HostSnapshot {
         hostname,
         collected_at: Utc::now(),
         agent_version: AGENT_VERSION.to_string(),
@@ -123,66 +115,10 @@ pub fn collect_host(fixtures: Option<&Path>) -> Result<HostSnapshot> {
         firewall_rules,
         inventory_complete,
         inventory_errors,
-        inventory_hash,
+        inventory_hash: String::new(),
         traffic_hash,
         traffic,
-    })
-}
-
-/// Drop nftables/iptables packet and byte counters so rule identity stays stable.
-pub fn stable_firewall_expr(expr: &str) -> String {
-    let mut out = String::with_capacity(expr.len());
-    let mut rest = expr;
-    while let Some(idx) = rest.find("counter") {
-        out.push_str(&rest[..idx]);
-        let after = &rest[idx + "counter".len()..];
-        let trimmed = after.trim_start();
-        if let Some(stripped) = strip_counter_values(trimmed) {
-            rest = stripped;
-        } else {
-            out.push_str("counter");
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn strip_counter_values(s: &str) -> Option<&str> {
-    let mut cur = s;
-    if let Some(next) = cur.strip_prefix("packets") {
-        cur = next.trim_start();
-        cur = skip_number(cur)?;
-        cur = cur.trim_start();
-    }
-    if let Some(next) = cur.strip_prefix("bytes") {
-        cur = next.trim_start();
-        cur = skip_number(cur)?;
-    } else if cur.as_ptr() == s.as_ptr() {
-        // bare "counter" with no packets/bytes
-        return Some(s);
-    }
-    Some(cur)
-}
-
-fn skip_number(s: &str) -> Option<&str> {
-    let n = s.chars().take_while(|c| c.is_ascii_digit()).count();
-    if n == 0 {
-        None
-    } else {
-        Some(&s[n..])
-    }
-}
-
-#[cfg(test)]
-mod hash_tests {
-    use super::stable_firewall_expr;
-
-    #[test]
-    fn strips_nft_counters() {
-        let a = stable_firewall_expr("tcp dport 22 counter packets 10 bytes 800 accept");
-        let b = stable_firewall_expr("tcp dport 22 counter packets 99 bytes 12000 accept");
-        assert_eq!(a, b);
-        assert_eq!(a, "tcp dport 22 accept");
-    }
+    };
+    snap.inventory_hash = stable_inventory_hash(&snap);
+    Ok(snap)
 }
