@@ -1153,6 +1153,7 @@ fn review_process(
         );
     }
     if p.flags.iter().any(|f| f == "deleted_exe")
+        && !lxc_runtime_memfd(p.exe.as_deref())
         && (!host || !ordinary_system_exe(p.exe.as_deref()))
     {
         push(
@@ -1196,6 +1197,13 @@ fn unique_remote(
         }
     }
     s.into_iter().collect()
+}
+
+/// LXC/Incus maps its runtime through a memfd named liblxc. The kernel reports
+/// that executable as `/memfd:liblxc (deleted)`. Other memfd names stay suspicious.
+fn lxc_runtime_memfd(exe: Option<&str>) -> bool {
+    let path = exe.unwrap_or("").trim_end_matches(" (deleted)");
+    path == "/memfd:liblxc" || path == "memfd:liblxc"
 }
 
 fn ordinary_system_exe(exe: Option<&str>) -> bool {
@@ -1430,6 +1438,28 @@ mod tests {
             .iter()
             .any(|f| f.rule_key == "process.deleted_exe"));
         assert!(review_process(Some(&g), None, &guest, false)
+            .iter()
+            .any(|f| f.rule_key == "process.deleted_exe"));
+        let lxc_memfd = ProcessHint {
+            pid: 78090,
+            name: "memfd:liblxc".into(),
+            exe: Some("/memfd:liblxc (deleted)".into()),
+            cmdline: None,
+            guest_id: None,
+            flags: vec!["deleted_exe".into()],
+        };
+        let other_memfd = ProcessHint {
+            pid: 14,
+            name: "payload".into(),
+            exe: Some("/memfd:payload (deleted)".into()),
+            cmdline: None,
+            guest_id: None,
+            flags: vec!["deleted_exe".into()],
+        };
+        assert!(review_process(None, None, &lxc_memfd, true)
+            .iter()
+            .all(|f| f.rule_key != "process.deleted_exe"));
+        assert!(review_process(None, None, &other_memfd, true)
             .iter()
             .any(|f| f.rule_key == "process.deleted_exe"));
     }

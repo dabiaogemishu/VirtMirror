@@ -1419,6 +1419,85 @@ mod tests {
     }
 
     #[test]
+    fn collapses_host_snapshots_that_only_differed_by_duplicate_docker_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        db.migrate().unwrap();
+        let mut once = snap("dup-fw-1", "cfg");
+        once.firewall_rules
+            .push(virtmirror_common::FirewallRuleSummary {
+                family: "ip".into(),
+                table: "filter".into(),
+                chain: "DOCKER".into(),
+                handle: None,
+                expression:
+                    "ip daddr 172.17.0.2 iifname != \"docker0\" counter packets 1 bytes 2 drop"
+                        .into(),
+                related_guest: None,
+            });
+        let mut thrice = once.clone();
+        thrice.inventory_hash = "dup-fw-3".into();
+        thrice.collected_at = Utc::now() + Duration::seconds(30);
+        for addr in ["172.18.0.3", "172.19.0.4"] {
+            thrice
+                .firewall_rules
+                .push(virtmirror_common::FirewallRuleSummary {
+                    family: "ip".into(),
+                    table: "filter".into(),
+                    chain: "DOCKER".into(),
+                    handle: None,
+                    expression: format!(
+                        "ip daddr {addr} iifname != \"docker0\" counter packets 3 bytes 4 drop"
+                    ),
+                    related_guest: None,
+                });
+        }
+        let mut changed = once.clone();
+        changed.inventory_hash = "dup-fw-real".into();
+        changed.collected_at = Utc::now() + Duration::seconds(60);
+        changed
+            .firewall_rules
+            .push(virtmirror_common::FirewallRuleSummary {
+                family: "ip".into(),
+                table: "filter".into(),
+                chain: "DOCKER".into(),
+                handle: None,
+                expression: "tcp dport 443 accept".into(),
+                related_guest: None,
+            });
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO agents(id, secret_hash, hostname, enrolled_at) VALUES('agt','s','h',?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+            for item in [&once, &thrice, &changed] {
+                conn.execute(
+                    "INSERT INTO config_snapshots(agent_id, guest_id, config_hash, snapshot_json, created_at)
+                     VALUES('agt', NULL, ?1, ?2, ?3)",
+                    params![
+                        item.inventory_hash,
+                        serde_json::to_string(item).unwrap(),
+                        item.collected_at.to_rfc3339()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        db.migrate().unwrap();
+        let conn = db.conn.lock().unwrap();
+        let snaps: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM config_snapshots WHERE guest_id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(snaps, 2, "multiplicity collapses, a distinct rule remains");
+    }
+
+    #[test]
     fn reenroll_same_hostname_revokes_previous_agent() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();

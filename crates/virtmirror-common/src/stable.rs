@@ -212,6 +212,9 @@ fn stable_fw_keys(rules: impl IntoIterator<Item = String>) -> Vec<String> {
         .map(|r| stable_firewall_identity(&r))
         .collect();
     keys.sort();
+    // Docker recreates the same rule once per container address. After address
+    // normalization those copies are identical, and the copy count is runtime churn.
+    keys.dedup();
     keys
 }
 
@@ -340,5 +343,26 @@ mod tests {
         assert!(a.contains("<docker-addr>"));
         let kept = stable_firewall_identity("ip saddr 10.120.0.114 accept");
         assert!(kept.contains("10.120.0.114"));
+    }
+
+    #[test]
+    fn duplicate_normalized_firewall_rules_do_not_change_identity() {
+        let once = stable_fw_keys([
+            "ip daddr 172.17.0.2 iifname != \"docker0\" counter packets 1 bytes 2 drop".into(),
+            "tcp dport 22 accept".into(),
+        ]);
+        let thrice = stable_fw_keys([
+            "ip daddr 172.17.0.2 iifname != \"docker0\" counter packets 3 bytes 4 drop".into(),
+            "ip daddr 172.18.0.3 iifname != \"docker0\" counter packets 5 bytes 6 drop".into(),
+            "ip daddr 172.19.0.4 iifname != \"docker0\" counter packets 7 bytes 8 drop".into(),
+            "tcp dport 22 accept".into(),
+        ]);
+        assert_eq!(once, thrice);
+        let changed = stable_fw_keys([
+            "ip daddr 172.17.0.2 iifname != \"docker0\" counter packets 1 bytes 2 drop".into(),
+            "tcp dport 22 accept".into(),
+            "tcp dport 443 accept".into(),
+        ]);
+        assert_ne!(once, changed);
     }
 }

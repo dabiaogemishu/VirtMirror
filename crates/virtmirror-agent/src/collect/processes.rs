@@ -173,7 +173,10 @@ fn interesting_host(p: &ProcessHint) -> bool {
     if p.flags.iter().any(|f| f == "tmp_exe") {
         return true;
     }
-    if p.flags.iter().any(|f| f == "deleted_exe") && !ordinary_system_exe(p.exe.as_deref()) {
+    if p.flags.iter().any(|f| f == "deleted_exe")
+        && !ordinary_system_exe(p.exe.as_deref())
+        && !lxc_runtime_memfd(p.exe.as_deref())
+    {
         return true;
     }
     watched_name(p)
@@ -191,6 +194,11 @@ fn watched_name(p: &ProcessHint) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase();
     WATCH_NAMES.iter().any(|w| name == *w || exe == *w)
+}
+
+fn lxc_runtime_memfd(exe: Option<&str>) -> bool {
+    let path = exe.unwrap_or("").trim_end_matches(" (deleted)");
+    path == "/memfd:liblxc" || path == "memfd:liblxc"
 }
 
 pub fn ordinary_system_exe(exe: Option<&str>) -> bool {
