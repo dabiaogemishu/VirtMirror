@@ -1,3 +1,4 @@
+import Operations from "./pages/Operations";
 import { Navigate, Route, Routes, NavLink, useNavigate } from "react-router-dom";
 import { getToken, setToken } from "./api/client";
 import Login from "./pages/Login";
@@ -37,6 +38,7 @@ function Shell({ children }: { children: React.ReactNode }) {
           <NavLink to="/traffic">流量去向</NavLink>
           <NavLink to="/findings">规则发现</NavLink>
           <NavLink to="/changes">变更追踪</NavLink>
+          <NavLink to="/operations">策略与投诉反查</NavLink>
           <NavLink to="/rules">规则目录</NavLink>
           <div className="nav-group">基础设施</div>
           <NavLink to="/agents">宿主机 / Agent</NavLink>
@@ -71,6 +73,7 @@ export default function App() {
       <Route path="/traffic" element={<Private><Traffic /></Private>} />
       <Route path="/findings" element={<Private><Findings /></Private>} />
       <Route path="/changes" element={<Private><Changes /></Private>} />
+      <Route path="/operations" element={<Private><Operations /></Private>} />
       <Route path="/rules" element={<Private><Rules /></Private>} />
       <Route path="/enroll" element={<Private><Enroll /></Private>} />
       <Route path="/ai" element={<Private><AiSettings /></Private>} />

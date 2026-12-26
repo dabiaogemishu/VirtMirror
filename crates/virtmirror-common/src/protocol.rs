@@ -42,6 +42,13 @@ pub enum AgentReport {
         inventory_hash: String,
         reported_at: DateTime<Utc>,
     },
+    /// Reuses existing guest records only after server capability negotiation.
+    /// snapshot.guests must be empty; traffic still covers the entire inventory.
+    TrafficSnapshot {
+        agent_id: String,
+        snapshot: HostSnapshot,
+        batch_id: String,
+    },
     FullSnapshot {
         agent_id: String,
         snapshot: HostSnapshot,
@@ -56,6 +63,12 @@ pub struct IngestResponse {
     pub collect_interval_secs: u64,
     pub heartbeat_interval_secs: u64,
     pub force_full_next: bool,
+    #[serde(default)]
+    pub supports_traffic_snapshot: bool,
+    #[serde(default)]
+    pub supports_guest_delta: bool,
+    #[serde(default)]
+    pub focus_guest: Option<String>,
     pub message: Option<String>,
 }
 

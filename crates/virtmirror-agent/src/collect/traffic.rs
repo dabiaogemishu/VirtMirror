@@ -14,6 +14,7 @@ const MAX_IPS_PER_DIR: usize = 50;
 pub fn collect_traffic(guests: &mut [GuestRecord], fixtures: Option<&Path>) -> TrafficReport {
     enrich_guest_addresses(guests, fixtures);
     enrich_nic_counters(guests, fixtures);
+    if fixtures.is_none() { super::metrics::rates(guests); }
 
     let now = Utc::now();
     let (lines, source, limitation) = read_conntrack(fixtures);
@@ -22,11 +23,22 @@ pub fn collect_traffic(guests: &mut [GuestRecord], fixtures: Option<&Path>) -> T
 
     let mut ip_owner: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, g) in guests.iter().enumerate() {
+        if g.id.starts_with("dedicated:") { continue; }
         for ip in guest_ips(g) {
             ip_owner.entry(ip).or_default().push(idx);
         }
     }
 
+    // A repeated address across projects is not proof of ownership.
+    let local_sets: Vec<_> = guests.iter().map(guest_ip_set).collect();
+    for ids in ip_owner.values_mut() {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    let mut conflicts = vec![false; guests.len()];
+    for ids in ip_owner.values().filter(|v| v.len() > 1) {
+        for &idx in ids { conflicts[idx] = true; }
+    }
     let mut per: Vec<GuestAccum> = guests.iter().map(|_| GuestAccum::default()).collect();
 
     if conntrack_available {
@@ -34,10 +46,11 @@ pub fn collect_traffic(guests: &mut [GuestRecord], fixtures: Option<&Path>) -> T
             if let Some(parsed) = parse_conntrack_line(line) {
                 let owners = match_owners(&parsed, &ip_owner);
                 for idx in owners {
+                    if conflicts[idx] { continue; }
                     per[idx].add(
                         &parsed,
                         guests[idx].id.as_str(),
-                        &guest_ip_set(&guests[idx]),
+                        &local_sets[idx],
                     );
                 }
             }
@@ -49,21 +62,30 @@ pub fn collect_traffic(guests: &mut [GuestRecord], fixtures: Option<&Path>) -> T
         let ips = guest_ips(g);
         let mut note = None;
         let mut cap = "collected".to_string();
-        if !conntrack_available {
+        if g.id.starts_with("dedicated:") {
+            cap = "not_collected".into();
+            note = Some("独立网络空间，宿主机连接表不能证明客户机连接。".into());
+        } else if !conntrack_available {
             cap = "not_collected".into();
             note = limitation.clone().or_else(|| {
                 Some("宿主机 conntrack 不可用，无法观察来源/去向 IP。未伪造数据。".into())
             });
+        } else if conflicts[idx] {
+            cap = "not_collected".into();
+            note = Some("多个实例使用相同 IP，缺少网络隔离信息，已暂停归属。".into());
         } else if ips.is_empty() {
             cap = "not_collected".into();
             note = Some(guest_ip_limitation(g));
         }
         let finished = per[idx].finish(now);
         guest_traffic.push(GuestTraffic {
+            usage: g.usage.clone(),
             guest_id: g.id.clone(),
             guest_name: g.name.clone(),
             rx_bytes: g.rx_bytes,
             tx_bytes: g.tx_bytes,
+            syn_in:per[idx].syn_in,
+            syn_out:per[idx].syn_out,
             connection_total: finished.total,
             tcp: finished.tcp,
             udp: finished.udp,
@@ -82,6 +104,8 @@ pub fn collect_traffic(guests: &mut [GuestRecord], fixtures: Option<&Path>) -> T
     }
 
     TrafficReport {
+        base_batch: None,
+        focus: None,
         collected_at: Some(now),
         conntrack_available,
         conntrack_source: source,
@@ -161,9 +185,9 @@ pub fn ip_scope(ip: &str) -> String {
 
 fn match_owners(parsed: &ParsedCt, ip_owner: &HashMap<String, Vec<usize>>) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
-    for ip in parsed.all_ips() {
-        if let Some(ids) = ip_owner.get(&ip) {
-            out.extend(ids.iter().copied());
+    for ip in [&parsed.orig_src, &parsed.orig_dst, &parsed.reply_src, &parsed.reply_dst] {
+        if let Some(ids) = ip_owner.get(ip) {
+            if let [idx] = ids.as_slice() { out.insert(*idx); }
         }
     }
     out
@@ -171,6 +195,8 @@ fn match_owners(parsed: &ParsedCt, ip_owner: &HashMap<String, Vec<usize>>) -> BT
 
 #[derive(Default)]
 struct GuestAccum {
+    syn_in:u32,
+    syn_out:u32,
     total: u32,
     tcp: u32,
     udp: u32,
@@ -228,21 +254,21 @@ impl GuestAccum {
                     parsed.orig_sport,
                 )
             } else if local.contains(&parsed.reply_src) && !local.contains(&parsed.reply_dst) {
-                // NAT reply path: remote often appears as reply source
+                // DNAT: original client -> public endpoint, guest -> client.
                 (
                     "inbound",
-                    parsed.reply_dst.clone(),
-                    parsed.reply_dport,
                     parsed.reply_src.clone(),
                     parsed.reply_sport,
+                    parsed.orig_src.clone(),
+                    parsed.orig_sport,
                 )
             } else if local.contains(&parsed.reply_dst) && !local.contains(&parsed.reply_src) {
                 (
                     "outbound",
-                    parsed.reply_src.clone(),
-                    parsed.reply_sport,
                     parsed.reply_dst.clone(),
                     parsed.reply_dport,
+                    parsed.orig_dst.clone(),
+                    parsed.orig_dport,
                 )
             } else {
                 return;
@@ -251,16 +277,26 @@ impl GuestAccum {
         if remote_ip.is_empty() || local.contains(&remote_ip) {
             return;
         }
+        if parsed.state.contains("SYN") {
+            if direction=="inbound" {self.syn_in+=1;} else {self.syn_out+=1;}
+        }
         if direction == "inbound" {
             *self.src.entry(remote_ip.clone()).or_insert(0) += 1;
         } else if direction == "outbound" {
             *self.dst.entry(remote_ip.clone()).or_insert(0) += 1;
         }
+        let translated = if direction == "inbound" && parsed.orig_dst != local_ip {
+            Some((parsed.orig_dst.clone(), parsed.orig_dport))
+        } else if direction == "outbound" && !parsed.reply_dst.is_empty()
+            && (parsed.reply_dst != local_ip || parsed.reply_dport != local_port) {
+            Some((parsed.reply_dst.clone(), parsed.reply_dport))
+        } else { None };
         let key = format!(
-            "{direction}|{}|{remote_ip}|{local_port}|{remote_port}|{}",
+            "{translated:?}|{local_ip}|{direction}|{}|{remote_ip}|{local_port}|{remote_port}|{}",
             parsed.protocol, parsed.state
         );
         let entry = self.flows.entry(key).or_insert_with(|| FlowObservation {
+            translated,
             direction: direction.into(),
             protocol: parsed.protocol.clone(),
             local_ip,
@@ -269,7 +305,7 @@ impl GuestAccum {
             remote_port,
             state: parsed.state.clone(),
             count: 0,
-            bytes: parsed.bytes,
+            bytes: None,
             first_seen: None,
             last_seen: None,
         });
@@ -284,9 +320,21 @@ impl GuestAccum {
     fn finish(&self, now: chrono::DateTime<Utc>) -> Finished {
         let source_ips = top_ips(&self.src, now);
         let dest_ips = top_ips(&self.dst, now);
-        let mut flows: Vec<_> = self.flows.values().cloned().collect();
-        flows.sort_by(|a, b| b.count.cmp(&a.count).then(a.remote_ip.cmp(&b.remote_ip)));
-        let truncated = flows.len() > MAX_FLOWS_PER_GUEST
+        // Rank references, cloning only the retained sample. Keep some room
+        // for low-volume mail/SSH observations amongst busy HTTPS traffic.
+        let mut ranked: Vec<_> = self.flows.values().collect();
+        ranked.sort_unstable_by(|a,b| b.count.cmp(&a.count)
+            .then(a.remote_ip.cmp(&b.remote_ip)).then(a.local_port.cmp(&b.local_port)));
+        let mut priority = BTreeSet::new();
+        for (i,flow) in ranked.iter().enumerate() {
+            if flow.direction=="outbound" && matches!(flow.remote_port,22|25|465|587|3333|4444|14444) {
+                priority.insert(i);
+                if priority.len()>=12 {break;}
+            }
+        }
+        let mut flows:Vec<_>=priority.iter().copied().chain((0..ranked.len()).filter(|i|!priority.contains(i)))
+            .take(MAX_FLOWS_PER_GUEST).map(|i|(*ranked[i]).clone()).collect();
+        let truncated = ranked.len() > MAX_FLOWS_PER_GUEST
             || self.src.len() > MAX_IPS_PER_DIR
             || self.dst.len() > MAX_IPS_PER_DIR;
         flows.truncate(MAX_FLOWS_PER_GUEST);
@@ -337,20 +385,6 @@ pub struct ParsedCt {
     pub reply_sport: u16,
     pub reply_dport: u16,
     pub bytes: Option<u64>,
-}
-
-impl ParsedCt {
-    fn all_ips(&self) -> Vec<String> {
-        [
-            self.orig_src.clone(),
-            self.orig_dst.clone(),
-            self.reply_src.clone(),
-            self.reply_dst.clone(),
-        ]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect()
-    }
 }
 
 pub fn parse_conntrack_line(line: &str) -> Option<ParsedCt> {
@@ -454,15 +488,23 @@ fn read_conntrack(fixtures: Option<&Path>) -> (Vec<String>, Option<String>, Opti
     }
 
     for path in ["/proc/net/nf_conntrack", "/proc/net/ip_conntrack"] {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            return (cap_lines(&text), Some(path.into()), None);
+        if let Ok(lines) = std::fs::File::open(path).and_then(read_lines) {
+            return (lines, Some(path.into()), None);
         }
     }
     for bin in ["conntrack", "/usr/sbin/conntrack", "/sbin/conntrack"] {
-        if let Ok(out) = std::process::Command::new(bin).args(["-L"]).output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                return (cap_lines(&text), Some(format!("{bin} -L")), None);
+        use std::process::Stdio;
+        if let Ok(mut child) = super::helper(bin)
+            .arg("-L").stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        {
+            let lines = child.stdout.take().map(read_lines);
+            let capped = matches!(&lines, Some(Ok(v)) if v.len() >= MAX_CONNTRACK_LINES);
+            // Dropping the reader closes the pipe. Let timeout reap its child.
+            let success = child.wait().is_ok_and(|s| s.success());
+            if let Some(Ok(lines)) = lines {
+                if capped || success {
+                    return (lines, Some(format!("{bin} -L")), None);
+                }
             }
         }
     }
@@ -474,6 +516,11 @@ fn read_conntrack(fixtures: Option<&Path>) -> (Vec<String>, Option<String>, Opti
                 .into(),
         ),
     )
+}
+
+fn read_lines(input: impl std::io::Read) -> std::io::Result<Vec<String>> {
+    use std::io::BufRead;
+    std::io::BufReader::new(input).lines().take(MAX_CONNTRACK_LINES).collect()
 }
 
 fn cap_lines(text: &str) -> Vec<String> {
@@ -540,6 +587,8 @@ fn load_mac_ip_map(fixtures: Option<&Path>) -> HashMap<String, Vec<String>> {
         for line in text.lines() {
             let cols: Vec<_> = line.split_whitespace().collect();
             if cols.len() >= 3 && cols[1].contains(':') {
+                let Ok(expiry) = cols[0].parse::<i64>() else { continue; };
+                if fixtures.is_none() && expiry != 0 && expiry < Utc::now().timestamp() { continue; }
                 if let Some(ip) = normalize_ip(cols[2]) {
                     map.entry(cols[1].to_ascii_lowercase())
                         .or_default()
@@ -547,6 +596,10 @@ fn load_mac_ip_map(fixtures: Option<&Path>) -> HashMap<String, Vec<String>> {
                 }
             }
         }
+    }
+    for addresses in map.values_mut() {
+        addresses.sort_unstable();
+        addresses.dedup();
     }
     map
 }
@@ -597,7 +650,7 @@ fn enrich_nic_counters(guests: &mut [GuestRecord], fixtures: Option<&Path>) {
         return;
     }
     for g in guests.iter_mut() {
-        if g.rx_bytes.is_some() || g.tx_bytes.is_some() {
+        if g.id.starts_with("dedicated:") || g.rx_bytes.is_some() || g.tx_bytes.is_some() {
             continue;
         }
         // Best-effort: match host TAP/veth counters by MAC via /sys/class/net/*/address
@@ -607,8 +660,15 @@ fn enrich_nic_counters(guests: &mut [GuestRecord], fixtures: Option<&Path>) {
         for nic in &g.nics {
             if let Some(ifname) = find_iface_for_guest(g, nic) {
                 if let (Some(r), Some(t)) = iface_bytes(&ifname) {
-                    rx = rx.saturating_add(r);
-                    tx = tx.saturating_add(t);
+                    for (idx, key) in ["tx_packets","rx_packets"].iter().enumerate() {
+                        if let Some(n) = std::fs::read_to_string(format!("/sys/class/net/{ifname}/statistics/{key}"))
+                            .ok().and_then(|s| s.trim().parse::<u64>().ok()) {
+                            g.usage.packets[idx] = Some(g.usage.packets[idx].unwrap_or(0).saturating_add(n));
+                        }
+                    }
+                    // Host TAP receive is guest transmit, and vice versa.
+                    rx = rx.saturating_add(t);
+                    tx = tx.saturating_add(r);
                     hit = true;
                 }
             }
@@ -621,16 +681,16 @@ fn enrich_nic_counters(guests: &mut [GuestRecord], fixtures: Option<&Path>) {
 }
 
 fn find_iface_for_guest(g: &GuestRecord, nic: &virtmirror_common::NicInfo) -> Option<String> {
-    // Incus containers typically have a host veth; names vary. Prefer MAC match on host NICs
-    // that are NOT the guest's own namespace — host side veth has a different MAC.
-    // For libvirt, target dev is stored in nic.name when we put it there.
-    if Path::new("/sys/class/net").join(&nic.name).exists()
-        && nic.name != "eth0"
-        && nic.name != "net"
+    use virtmirror_common::GuestKind;
+    if !matches!(g.kind, GuestKind::QemuLibvirt | GuestKind::QemuStandalone)
+        || nic.name.is_empty() || nic.name.contains('/') || matches!(nic.name.as_str(), "." | "..")
     {
+        return None;
+    }
+    let flags = std::fs::read_to_string(Path::new("/sys/class/net").join(&nic.name).join("tun_flags")).ok()?;
+    if u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).ok()? & 2 != 0 {
         return Some(nic.name.clone());
     }
-    let _ = g;
     None
 }
 
@@ -712,5 +772,20 @@ mod tests {
         assert_eq!(fin.source_ips[0].ip, "198.51.100.9");
         assert_eq!(fin.flows[0].direction, "inbound");
         assert_eq!(fin.flows[0].local_port, 22);
+    }
+
+    #[test]
+    fn dnat_preserves_client_and_counts_each_byte_once() {
+        let parsed = parse_conntrack_line("tcp 6 100 ESTABLISHED src=198.51.100.9 dst=203.0.113.1 sport=44444 dport=30022 bytes=10 src=10.0.0.2 dst=198.51.100.9 sport=22 dport=44444 bytes=20").unwrap();
+        let mut acc = GuestAccum::default();
+        acc.add(&parsed, "g", &guest_ip_set(&guest("g", "10.0.0.2")));
+        let f = acc.finish(Utc::now());
+        assert_eq!(f.source_ips[0].ip, "198.51.100.9");
+        assert_eq!(f.flows[0].local_port, 22);
+        assert_eq!(f.flows[0].remote_port, 44444);
+        assert_eq!(f.flows[0].bytes, Some(30));
+        assert_eq!(f.flows[0].translated,Some(("203.0.113.1".to_owned(),30022)));
+        let owners = HashMap::from([("10.0.0.2".to_owned(), vec![0, 1])]);
+        assert!(match_owners(&parsed, &owners).is_empty());
     }
 }

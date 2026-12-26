@@ -136,83 +136,156 @@ async fn run_loop(
     let mut last_traffic_hash = String::new();
     let http = client::AgentHttp::new(cfg.clone())?;
 
-    // Drain outbox first (non-blocking head: skip permanent failures)
-    drain_outbox(&http, &outbox_dir).await;
+    use tokio::time::{sleep_until, Duration, Instant};
+    let mut collect_secs = cfg.collect_interval_secs.clamp(5, 86400);
+    let mut heartbeat_secs = cfg.heartbeat_interval_secs.clamp(5, 86400);
+    let mut next_collect = Instant::now();
+    let mut next_heartbeat = next_collect;
+    let mut refresh = next_collect;
+    let mut supports_traffic = false;
+    let mut supports_delta = false;
+    let mut focus:Option<String>=None;
+    let mut baseline = String::new();
+    let mut hashes = std::collections::BTreeMap::new();
+    let mut last_mapping = String::new();
+    let mut metrics_due = next_collect;
+    let mut hostname = hostname::get_hostname();
 
     loop {
-        let snap = match collect::collect_host(fixtures) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("采集失败: {e:#}");
-                if once {
-                    return Err(e);
+        sleep_until(next_collect.min(next_heartbeat)).await;
+        let mut full = None;
+        if Instant::now() >= next_collect {
+            let fixture_dir = fixtures.map(|p| p.to_path_buf());
+            match tokio::task::spawn_blocking(move || collect::collect_host(fixture_dir.as_deref())).await? {
+                Ok(mut snap) => {
+                    if let Some(id)=focus.take() {
+                        let note=collect::processes::focus(&snap.guests,&id);
+                        snap.traffic.focus=Some((id,note));
+                        refresh=Instant::now();
+                    }
+                    hostname = snap.hostname.clone();
+                    let mapping = virtmirror_common::sha256_hex(&serde_json::to_vec(
+                        &snap.guests.iter().map(|g| (&g.id, &g.nics, g.kind.as_str())).collect::<Vec<_>>()
+                    )?);
+                    if mapping != last_mapping || snap.inventory_hash != last_hash || snap.traffic_hash != last_traffic_hash
+                        || Instant::now() >= refresh || Instant::now() >= metrics_due
+                    {
+                        full = Some((snap, mapping));
+                    }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(cfg.collect_interval_secs)).await;
-                continue;
+                Err(e) if once => return Err(e),
+                Err(e) => tracing::warn!("采集失败: {e:#}"),
             }
-        };
-
-        // Full snapshot when stable config or bounded traffic observations change.
-        // Traffic is sampled at the same minute-level collect cycle; no extra polling loop.
-        if snap.inventory_hash != last_hash || snap.traffic_hash != last_traffic_hash {
+            next_collect = Instant::now() + Duration::from_secs(collect_secs);
+        }
+        if full.is_none() && !once && Instant::now() < next_heartbeat {
+            continue;
+        }
+        let mut pending = None;
+        let mut compact = false;
+        let mut next_hashes = std::collections::BTreeMap::new();
+        let report = if let Some((mut snapshot, mapping)) = full {
             let batch_id = format!("batch_{}", uuid::Uuid::new_v4().simple());
-            let report = virtmirror_common::AgentReport::FullSnapshot {
-                agent_id: cfg.agent_id.clone(),
-                snapshot: snap.clone(),
-                batch_id: batch_id.clone(),
-            };
-            let body = serde_json::to_vec(&report)?;
-            match http.ingest(&body).await {
-                Ok(resp) => {
-                    tracing::info!(
-                        "全量上报成功 persisted={} guests={}",
-                        resp.persisted,
-                        snap.guests.len()
-                    );
-                    last_hash = snap.inventory_hash.clone();
-                    last_traffic_hash = snap.traffic_hash.clone();
-                    // Update intervals from response
+            compact = supports_traffic && snapshot.inventory_complete && snapshot.inventory_errors.is_empty()
+                && snapshot.inventory_hash == last_hash && mapping == last_mapping
+                && Instant::now() < refresh;
+            pending = Some((batch_id.clone(), snapshot.inventory_hash.clone(), snapshot.traffic_hash.clone(), mapping));
+            for g in &snapshot.traffic.guests {
+                // Per-guest hashes exclude timestamps only; identical samples can
+                // be represented by the acknowledged base batch.
+                let mut stable = g.clone();
+                for v in stable.source_ips.iter_mut().chain(stable.dest_ips.iter_mut()) {
+                    v.first_seen=None; v.last_seen=None;
                 }
-                Err(e) => {
-                    tracing::warn!("上报失败，写入 outbox: {e:#}");
-                    outbox::enqueue(&outbox_dir, &batch_id, &body)?;
+                for v in &mut stable.flows {v.first_seen=None;v.last_seen=None;}
+                next_hashes.insert(g.guest_id.clone(),virtmirror_common::sha256_hex(&serde_json::to_vec(&stable)?));
+            }
+            if compact {
+                if supports_delta && !baseline.is_empty() && hashes.len()==next_hashes.len()
+                    && hashes.keys().eq(next_hashes.keys()) {
+                    snapshot.traffic.guests.retain(|g|hashes.get(&g.guest_id)!=next_hashes.get(&g.guest_id));
+                    if snapshot.traffic.guests.len()<hashes.len() {
+                        snapshot.traffic.base_batch=Some(baseline.clone());
+                    }
+                }
+                snapshot.guests.clear();
+                virtmirror_common::AgentReport::TrafficSnapshot {
+                    agent_id: cfg.agent_id.clone(), snapshot, batch_id,
+                }
+            } else {
+                virtmirror_common::AgentReport::FullSnapshot {
+                    agent_id: cfg.agent_id.clone(), snapshot, batch_id,
                 }
             }
         } else {
-            let report = virtmirror_common::AgentReport::Heartbeat {
+            virtmirror_common::AgentReport::Heartbeat {
                 agent_id: cfg.agent_id.clone(),
                 agent_version: AGENT_VERSION.to_string(),
-                hostname: snap.hostname.clone(),
-                inventory_hash: snap.inventory_hash.clone(),
+                hostname: hostname.clone(),
+                inventory_hash: last_hash.clone(),
                 reported_at: chrono::Utc::now(),
-            };
-            let body = serde_json::to_vec(&report)?;
-            match http.ingest(&body).await {
-                Ok(_) => tracing::debug!("心跳成功"),
-                Err(e) => tracing::warn!("心跳失败: {e:#}"),
             }
-            // Also try drain outbox on heartbeat path
-            drain_outbox(&http, &outbox_dir).await;
-        }
-
-        if once {
-            break;
-        }
-        let unchanged = last_hash == snap.inventory_hash && last_traffic_hash == snap.traffic_hash;
-        let sleep_secs = if unchanged {
-            cfg.heartbeat_interval_secs.min(cfg.collect_interval_secs)
-        } else {
-            cfg.collect_interval_secs
         };
-        tokio::time::sleep(std::time::Duration::from_secs(sleep_secs.max(5))).await;
+        let body = serde_json::to_vec(&report)?;
+        match http.ingest(&body).await {
+            Ok(resp) => {
+                supports_traffic = resp.supports_traffic_snapshot;
+                supports_delta = resp.supports_guest_delta;
+                focus=resp.focus_guest.clone();
+                if let Some((batch, inventory, traffic, mapping)) = pending {
+                    if resp.persisted {
+                        baseline = batch;
+                        hashes = next_hashes;
+                    } else {
+                        baseline.clear();
+                        refresh = Instant::now();
+                    }
+                    last_mapping = mapping;
+                    metrics_due = Instant::now() + Duration::from_secs(180);
+                    last_hash = inventory;
+                    last_traffic_hash = traffic;
+                    if !compact && resp.persisted { refresh = Instant::now() + Duration::from_secs(900); }
+                    tracing::info!("上报完成 compact={compact} persisted={}", resp.persisted);
+                }
+                let interval = resp.collect_interval_secs.clamp(5, 86400);
+                if interval != collect_secs {
+                    collect_secs = interval;
+                    next_collect = Instant::now() + Duration::from_secs(interval);
+                }
+                heartbeat_secs = resp.heartbeat_interval_secs.clamp(5, 86400);
+                if resp.force_full_next {
+                    next_collect = next_collect.min(Instant::now() + Duration::from_secs(10));
+                    refresh = Instant::now();
+                }
+                drain_outbox(&http, &outbox_dir).await;
+            }
+            Err(e) => {
+                tracing::warn!("上报失败: {e:#}");
+                if compact { refresh = Instant::now(); }
+                if let Some((id, _, _, _)) = pending {
+                    if !e.is_permanent() {
+                        if let Err(err) = outbox::enqueue(&outbox_dir, &id, &body) {
+                            tracing::error!("无法缓存本次快照，下轮重新采集: {err:#}");
+                        }
+                    }
+                }
+            }
+        }
+        if once { break; }
+        next_heartbeat = Instant::now() + Duration::from_secs(heartbeat_secs);
     }
     Ok(())
 }
 
 async fn drain_outbox(http: &client::AgentHttp, dir: &std::path::Path) {
     let batches = outbox::list(dir).unwrap_or_default();
-    for b in batches {
-        match http.ingest(&b.body).await {
+    for b in batches.into_iter().take(2) {
+        let Ok(body) = b.read(dir) else {
+            tracing::warn!("补传批次 {} 不完整或校验失败", b.id);
+            let _ = outbox::quarantine(dir, &b.id);
+            continue;
+        };
+        match http.ingest(&body).await {
             Ok(_) => {
                 let _ = outbox::remove(dir, &b.id);
                 tracing::info!("outbox 批次 {} 已补传", b.id);

@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 use virtmirror_common::{
     hash_json, Capability, DiskInfo, GuestKind, GuestRecord, GuestStatus, NicInfo, ProxyDevice,
     ResourceSpec,
@@ -67,7 +66,7 @@ fn list_domains(fixtures: Option<&Path>) -> Result<Vec<(String, String)>> {
 }
 
 fn list_domains_virsh() -> Result<Vec<(String, String)>> {
-    let out = Command::new("virsh")
+    let out = super::helper("virsh")
         .args(["-c", "qemu:///system", "list", "--all", "--name"])
         .output()
         .context("virsh list")?;
@@ -77,7 +76,7 @@ fn list_domains_virsh() -> Result<Vec<(String, String)>> {
     let names = String::from_utf8(out.stdout)?;
     let mut result = Vec::new();
     for name in names.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        let st = Command::new("virsh")
+        let st = super::helper("virsh")
             .args(["-c", "qemu:///system", "domstate", name])
             .output()
             .ok()
@@ -122,7 +121,7 @@ fn collect_one(name: &str, state: &str, fixtures: Option<&Path>) -> Result<Guest
         let p = fx.join(format!("libvirt/{name}.xml"));
         std::fs::read_to_string(&p).with_context(|| format!("{}", p.display()))?
     } else {
-        match Command::new("virsh")
+        match super::helper("virsh")
             .args(["-c", "qemu:///system", "dumpxml", name])
             .output()
         {
@@ -152,10 +151,9 @@ fn collect_one(name: &str, state: &str, fixtures: Option<&Path>) -> Result<Guest
         let mac = extract_attr_tag(&iface, "mac", "address");
         let bridge = extract_attr_tag(&iface, "source", "bridge")
             .or_else(|| extract_attr_tag(&iface, "source", "network"));
-        let model = extract_attr_tag(&iface, "model", "type");
         let target = extract_attr_tag(&iface, "target", "dev");
         nics.push(NicInfo {
-            name: target.or(model).unwrap_or_else(|| "net".into()),
+            name: target.unwrap_or_else(|| "net".into()),
             nictype,
             network: bridge,
             network_type: None,
@@ -223,23 +221,8 @@ fn collect_one(name: &str, state: &str, fixtures: Option<&Path>) -> Result<Guest
     let raw_config_hash =
         hash_json(&serde_json::json!({ "xml_sha": virtmirror_common::sha256_hex(xml.as_bytes()) }));
 
-    let autostart = if fixtures.is_some() {
-        None
-    } else {
-        Command::new("virsh")
-            .args(["-c", "qemu:///system", "dominfo", name])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.to_lowercase().contains("autostart:"))
-            .and_then(|has| {
-                if !has {
-                    return None;
-                }
-                // parse Autostart: enable/disable
-                None
-            })
-    };
+    // No per-domain dominfo subprocess: the previous parser always returned None.
+    let autostart = None;
 
     Ok(GuestRecord {
         id: format!("libvirt:{name}"),

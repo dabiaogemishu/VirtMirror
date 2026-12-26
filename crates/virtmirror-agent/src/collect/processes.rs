@@ -79,8 +79,8 @@ pub fn attach_processes(
     traffic: &mut TrafficReport,
     fixtures: Option<&Path>,
 ) {
-    let rows = if let Some(fx) = fixtures {
-        read_fixture_processes(fx)
+    let (rows, mut partial) = if let Some(fx) = fixtures {
+        (read_fixture_processes(fx), false)
     } else {
         scan_proc()
     };
@@ -90,30 +90,30 @@ pub fn attach_processes(
     let mut lxc_by_name: BTreeMap<String, String> = BTreeMap::new();
     for g in guests {
         if g.kind == GuestKind::IncusLxc {
-            lxc_by_name.insert(g.name.clone(), g.id.clone());
+            if let Some(pid)=g.usage.init_pid {
+                if let Some(payload)=std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
+                    .and_then(|cg|guest_from_cgroup(&cg)) {
+                    lxc_by_name.entry(payload).and_modify(|id|{if id.as_str()!=g.id.as_str() {id.clear();}})
+                        .or_insert_with(||g.id.clone());
+                    continue;
+                }
+            }
+            lxc_by_name.entry(g.name.clone())
+                .and_modify(|id| id.clear()).or_insert_with(|| g.id.clone());
         }
     }
 
     for mut row in rows {
-        let mapped = row
-            .guest_id
-            .as_ref()
-            .and_then(|hint| {
-                guests
-                    .iter()
-                    .find(|g| g.id == *hint)
-                    .map(|g| g.id.clone())
-                    .or_else(|| {
-                        hint.rsplit(':')
-                            .next()
-                            .and_then(|name| lxc_by_name.get(name).cloned())
-                    })
-            })
-            .or_else(|| {
-                row.guest_id
-                    .as_ref()
-                    .and_then(|n| lxc_by_name.get(n).cloned())
-            });
+        let mapped = row.guest_id.as_ref().and_then(|hint| {
+            guests.iter().find(|g| g.kind == GuestKind::IncusLxc && g.id == *hint)
+                .map(|g| g.id.clone())
+                .or_else(|| lxc_by_name.get(hint).filter(|id| !id.is_empty()).cloned())
+        });
+        if row.guest_id.is_some() && mapped.is_none() {
+            // An unresolved container process must not become a host finding.
+            partial = true;
+            continue;
+        }
         if let Some(gid) = mapped {
             row.guest_id = Some(gid.clone());
             by_guest.entry(gid).or_default().push(row);
@@ -130,12 +130,17 @@ pub fn attach_processes(
             Some(GuestKind::IncusLxc) => {
                 let mut list = by_guest.remove(&gt.guest_id).unwrap_or_default();
                 list.retain(interesting);
+                let incomplete = partial || list.len() > MAX_PROC_PER_GUEST;
                 list.truncate(MAX_PROC_PER_GUEST);
                 gt.process_capability = "collected".into();
                 gt.process_note = Some(
                     "仅保留名称命中关注名单、可执行文件已删除、或位于临时目录的进程摘要。未进入客户机执行命令。"
                         .into(),
                 );
+                if incomplete {
+                    gt.process_capability = "partial".into();
+                    gt.process_note = Some("进程采集受限或存在未归属的容器进程，仅展示可确认的线索。".into());
+                }
                 gt.processes = list;
             }
             Some(GuestKind::IncusVmNat)
@@ -155,14 +160,19 @@ pub fn attach_processes(
         }
     }
 
+    partial |= host.len() > MAX_HOST_PROC;
     host.truncate(MAX_HOST_PROC);
     traffic.host_processes = host;
     traffic.host_process_note = Some(
         "宿主机进程为一次只读 /proc 快照，仅上报关注名单或可疑路径，不是完整进程清单。".into(),
     );
+    if partial {
+        traffic.host_process_note = Some("partial: 进程扫描不完整，无法据此确认风险已恢复。".into());
+    }
 }
 
 fn interesting(p: &ProcessHint) -> bool {
+    if p.flags.iter().any(|f| f == "stratum_cmdline") { return true; }
     if p.flags.iter().any(|f| f == "deleted_exe" || f == "tmp_exe") {
         return true;
     }
@@ -170,6 +180,7 @@ fn interesting(p: &ProcessHint) -> bool {
 }
 
 fn interesting_host(p: &ProcessHint) -> bool {
+    if p.flags.iter().any(|f| f == "stratum_cmdline") { return true; }
     if p.flags.iter().any(|f| f == "tmp_exe") {
         return true;
     }
@@ -210,10 +221,10 @@ pub fn ordinary_system_exe(exe: Option<&str>) -> bool {
         || path.starts_with("/sbin/")
 }
 
-fn scan_proc() -> Vec<ProcessHint> {
+fn scan_proc() -> (Vec<ProcessHint>, bool) {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir("/proc") else {
-        return out;
+        return (out, true);
     };
     let mut n = 0usize;
     for ent in rd.flatten() {
@@ -234,7 +245,7 @@ fn scan_proc() -> Vec<ProcessHint> {
             out.push(hint);
         }
     }
-    out
+    (out, n > MAX_PIDS)
 }
 
 fn read_pid(pid: u32) -> Option<ProcessHint> {
@@ -259,9 +270,12 @@ fn read_pid(pid: u32) -> Option<ProcessHint> {
             flags.push("tmp_exe".into());
         }
     }
-    let cmdline = std::fs::read(format!("{base}/cmdline")).ok().map(|raw| {
+    use std::io::Read;
+    let cmdline = std::fs::File::open(format!("{base}/cmdline")).ok().and_then(|f| {
+        let mut raw = Vec::new();
+        f.take(512).read_to_end(&mut raw).ok()?;
         let text = String::from_utf8_lossy(&raw).replace('\0', " ");
-        text.chars().take(160).collect::<String>()
+        Some(text.chars().take(160).collect::<String>())
     });
     if cmdline
         .as_deref()
@@ -276,7 +290,7 @@ fn read_pid(pid: u32) -> Option<ProcessHint> {
         pid,
         name: comm,
         exe: exe_raw,
-        cmdline,
+        cmdline: None, // Keep only locally derived indicators, never arguments or tokens.
         guest_id,
         flags,
     })
@@ -337,4 +351,41 @@ fn read_fixture_processes(fx: &Path) -> Vec<ProcessHint> {
         });
     }
     out
+}
+
+/// Inspect a single isolated LXC network namespace via procfs. No guest commands.
+pub fn focus(guests:&[GuestRecord],id:&str)->String {
+    use std::{collections::BTreeSet,fs,io::{BufRead,BufReader}};
+    let Some(g)=guests.iter().find(|g|g.id==id) else {return "未找到实例".into();};
+    if g.kind!=GuestKind::IncusLxc {return "虚拟机内部监听不可见，已刷新宿主机证据。".into();}
+    let Some(pid)=g.usage.init_pid else {return "未取得容器 init PID".into();};
+    let identity=||->Option<_>{
+        let net=fs::read_link(format!("/proc/{pid}/ns/net")).ok()?;
+        if net==fs::read_link("/proc/self/ns/net").ok()? {return None;}
+        let cg=fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let payload=guest_from_cgroup(&cg)?;
+        let project=g.project.as_deref().unwrap_or("default");
+        let expected=if project=="default"{g.name.clone()}else{format!("{project}_{}",g.name)};
+        if payload!=expected {return None;}
+        Some((net,cg))
+    };
+    let Some(before)=identity() else {return "无法确认独立网络或容器身份，未读取监听信息".into();};
+    let mut ports=BTreeSet::new();
+    let mut partial=false;
+    for name in ["tcp","tcp6","udp","udp6"] {
+        let Ok(file)=fs::File::open(format!("/proc/{pid}/net/{name}")) else {partial=true;continue;};
+        for (i,line) in BufReader::new(file).lines().skip(1).enumerate() {
+            if i>=1024 || ports.len()>=64 {partial=true;break;}
+            let Ok(line)=line else {partial=true;break;};
+            let mut fields=line.split_whitespace();
+            let Some((_,hex))=fields.nth(1).and_then(|x|x.rsplit_once(':')) else {continue;};
+            let state=fields.nth(1);
+            if state==Some(if name.starts_with("tcp") {"0A"} else {"07"}) {
+                if let Ok(port)=u16::from_str_radix(hex,16){ports.insert(format!("{name}/{port}"));}
+            }
+        }
+    }
+    if identity()!=Some(before) {return "采集期间容器身份变化，已丢弃结果".into();}
+    format!("TCP 监听及 UDP 未连接端口{}：{}",if partial {"（部分）"} else {""},
+        if ports.is_empty(){"未观察到".to_owned()}else{ports.into_iter().collect::<Vec<_>>().join("，")})
 }

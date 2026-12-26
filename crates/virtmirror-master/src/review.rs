@@ -76,6 +76,11 @@ const MALWARE_NAMES: &[&str] = &["billgates", "dbused", "watchdogs", "sysupdate"
 
 pub fn catalog() -> Vec<RuleCatalogEntry> {
     vec![
+        e("window.cpu","traffic","行为窗口",Severity::Medium,"CPU 使用偏高","三个五分钟时段中至少两个达到节点 CPU 阈值。","编译、压缩等任务也会占用 CPU。"),
+        e("window.pps","traffic","行为窗口",Severity::Medium,"出站包速率偏高","三个时段中至少两个达到上行 PPS 阈值。","实时业务可能产生大量小包。"),
+        e("window.tx","traffic","行为窗口",Severity::Medium,"出站带宽偏高","三个时段中至少两个达到上行速率阈值。","检查备份和内容分发任务。"),
+        e("window.connections","traffic","行为窗口",Severity::Medium,"连接规模偏高","三个时段中至少两个达到连接阈值。","入站繁忙不代表主动滥用。"),
+        e("traffic.inbound_syn","traffic","网络行为",Severity::Medium,"入站 SYN 集中","入站 SYN 状态数量占当前连接至少一半。","实例可能正在遭受扫描，应先核对方向。"),
         e(
             "incus.privileged",
             "isolation",
@@ -456,6 +461,9 @@ pub fn review_snapshot(
     }
 
     for g in &snap.guests {
+        if g.capability.as_str() == "collection_failed" {
+            continue;
+        }
         findings.extend(review_guest(g));
         if let Some(t) = traffic_map.get(&g.id) {
             findings.extend(review_traffic(g, t));
@@ -903,16 +911,20 @@ fn review_traffic(g: &GuestRecord, t: &GuestTraffic) -> Vec<Finding> {
         ));
     }
 
-    if t.syn >= 30 && t.syn * 2 >= t.connection_total.max(1) {
+    if t.syn_in>=30 && t.syn_in.saturating_mul(2)>=t.connection_total.max(1) {
+        out.push(finding(g,"traffic.inbound_syn","traffic",Severity::Medium,"入站 SYN 集中",
+            "外部连接集中到本实例，可能受到扫描或突发访问，不作为主动攻击证据。",None,Some(t.syn_in.to_string())));
+    }
+    if t.syn_out >= 30 && t.syn_out.saturating_mul(2) >= t.connection_total.max(1) {
         out.push(finding(
             g,
             "traffic.syn_scan",
             "scan",
             Severity::High,
             "大量 SYN 状态连接",
-            &format!("SYN 相关 {} / 总连接 {}", t.syn, t.connection_total),
+            &format!("出站 SYN {} / 总连接 {}", t.syn_out, t.connection_total),
             Some("SYN 占比不高".into()),
-            Some(t.syn.to_string()),
+            Some(t.syn_out.to_string()),
         ));
     }
 
@@ -1145,11 +1157,7 @@ fn review_process(
             "mining",
             Severity::High,
             "命令行含 stratum 矿池地址",
-            format!(
-                "{scope}进程 {} cmdline {}",
-                p.name,
-                p.cmdline.as_deref().unwrap_or("未知")
-            ),
+            format!("{scope}进程 {} 命中 Stratum 协议特征，未展示原始参数。", p.name),
         );
     }
     if p.flags.iter().any(|f| f == "deleted_exe")
@@ -1363,10 +1371,12 @@ mod tests {
     fn miner_port_and_process() {
         let g = sample_guest(false);
         let t = GuestTraffic {
+            usage: Default::default(),
             guest_id: g.id.clone(),
             guest_name: g.name.clone(),
             traffic_capability: "collected".into(),
             flows: vec![FlowObservation {
+                translated: None,
                 direction: "outbound".into(),
                 protocol: "tcp".into(),
                 local_ip: "10.0.0.2".into(),

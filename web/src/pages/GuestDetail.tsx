@@ -1,3 +1,4 @@
+import { Samples } from "./Operations";
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
@@ -51,6 +52,8 @@ export default function GuestDetail() {
         <div className="card"><div className="label">去向 IP</div><div className="value">{collected ? (t.dest_ips || []).length : "未采集"}</div></div>
         <div className="card"><div className="label">累计入/出</div><div className="value" style={{ fontSize: "1.05rem" }}>{fmtBytes(t.rx_bytes ?? rec.rx_bytes)} / {fmtBytes(t.tx_bytes ?? rec.tx_bytes)}</div></div>
       </div>
+      <Samples agent={agentId} guest={guestId}/>
+      {t.truncated && <div className="limit">连接表或实例明细达到采样上限，未列出的连接仍可能存在。</div>}
       {t.traffic_note && <div className="limit">{t.traffic_note}</div>}
       {t.process_note && <div className="limit">{t.process_note}</div>}
       <div className="tabs">
@@ -75,7 +78,7 @@ export default function GuestDetail() {
                   <td>{f.direction === "inbound" ? "入站" : f.direction === "outbound" ? "出站" : f.direction}</td>
                   <td>{f.protocol}</td>
                   <td className="mono">{f.local_ip}:{f.local_port}</td>
-                  <td className="mono">{f.remote_ip}:{f.remote_port}</td>
+                  <td className="mono">{f.remote_ip}:{f.remote_port}{f.translated && <div className="muted">映射 {f.translated[0]} / {f.translated[1]}</div>}</td>
                   <td>{f.state}</td>
                   <td>{f.count}</td>
                   <td>{f.bytes ?? "—"}</td>
@@ -135,7 +138,7 @@ function IpTable({ title, rows, history }: { title: string; rows: any[]; history
         <thead><tr><th>IP</th><th>范围</th><th>本次次数</th></tr></thead>
         <tbody>
           {rows.map((r: any) => (
-            <tr key={r.ip}><td className="mono ip">{r.ip}</td><td>{r.scope === "public" ? "公网" : r.scope === "private" ? "内网" : r.scope}</td><td>{r.count}</td></tr>
+            <tr key={r.ip}><td className="mono ip">{r.ip}<div className="muted">{r.network_label}</div></td><td>{r.scope === "public" ? "公网" : r.scope === "private" ? "内网" : r.scope}</td><td>{r.count}</td></tr>
           ))}
         </tbody>
       </table>
@@ -147,7 +150,7 @@ function IpTable({ title, rows, history }: { title: string; rows: any[]; history
             <thead><tr><th>IP</th><th>累计</th><th>首次</th><th>最近</th></tr></thead>
             <tbody>
               {history.slice(0, 20).map((h: any) => (
-                <tr key={h.ip}><td className="mono ip">{h.ip}</td><td>{h.hit_count}</td><td>{fmtTime(h.first_seen)}</td><td>{fmtTime(h.last_seen)}</td></tr>
+                <tr key={h.ip}><td className="mono ip">{h.ip}<div className="muted">{h.network_label}</div></td><td>{h.hit_count}</td><td>{fmtTime(h.first_seen)}</td><td>{fmtTime(h.last_seen)}</td></tr>
               ))}
             </tbody>
           </table>

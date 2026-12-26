@@ -82,3 +82,12 @@ input, select, textarea { background: #0d1524; color: var(--text); border: 1px s
   .split { grid-template-columns: 1fr; }
   .main { padding: 1rem; }
 }
+
+.ops .panel { margin: 16px 0; overflow-wrap: anywhere; }
+.ops-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap:14px; margin: 16px 0; }
+.ops label { display:block; font-size:14px; }
+.ops input, .ops select, .ops textarea { display:block; width:100%; margin-top:6px; }
+.ops input[type=checkbox] {display:inline;}
+.ops textarea { min-height:96px; resize:vertical; }
+.ops summary { cursor:pointer; }
+.ops td { max-width:420px; white-space:normal; }

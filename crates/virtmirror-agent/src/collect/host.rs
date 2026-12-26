@@ -19,7 +19,7 @@ pub fn udp_ephemeral_range() -> (u16, u16) {
 pub fn listening_ports() -> Result<Vec<HostListeningPort>> {
     let mut ports = Vec::new();
     // Prefer ss
-    if let Ok(out) = std::process::Command::new("ss").args(["-lntupH"]).output() {
+    if let Ok(out) = super::helper("ss").args(["-lntupH"]).output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
@@ -30,7 +30,7 @@ pub fn listening_ports() -> Result<Vec<HostListeningPort>> {
             return Ok(ports);
         }
     }
-    Ok(ports)
+    anyhow::bail!("ss 读取失败")
 }
 
 fn parse_ss_line(line: &str) -> Option<HostListeningPort> {
@@ -87,7 +87,7 @@ pub fn firewall_rules(fixtures: Option<&Path>) -> Result<Vec<FirewallRuleSummary
         }
         return Ok(vec![]);
     }
-    if let Ok(out) = std::process::Command::new("nft")
+    if let Ok(out) = super::helper("nft")
         .args(["list", "ruleset"])
         .output()
     {
@@ -95,7 +95,7 @@ pub fn firewall_rules(fixtures: Option<&Path>) -> Result<Vec<FirewallRuleSummary
             return Ok(parse_nft_listing(&String::from_utf8_lossy(&out.stdout)));
         }
     }
-    if let Ok(out) = std::process::Command::new("iptables-save").output() {
+    if let Ok(out) = super::helper("iptables-save").output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             return Ok(text
@@ -113,7 +113,7 @@ pub fn firewall_rules(fixtures: Option<&Path>) -> Result<Vec<FirewallRuleSummary
                 .collect());
         }
     }
-    Ok(vec![])
+    anyhow::bail!("nft 和 iptables-save 均不可用")
 }
 
 fn parse_nft_listing(text: &str) -> Vec<FirewallRuleSummary> {

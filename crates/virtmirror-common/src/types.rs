@@ -106,6 +106,20 @@ pub struct ResourceSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ResourceUsage {
+    #[serde(skip)]
+    pub cpu_ns: Option<u64>,
+    #[serde(skip)]
+    pub init_pid: Option<u32>,
+    #[serde(skip)]
+    pub packets: [Option<u64>; 2],
+    #[serde(default)]
+    pub rx_mbps: Option<f64>,
+    #[serde(default)]
+    pub tx_mbps: Option<f64>,
+    #[serde(default)]
+    pub rx_pps: Option<f64>,
+    #[serde(default)]
+    pub tx_pps: Option<f64>,
     pub cpu_percent: Option<f64>,
     pub memory_bytes: Option<u64>,
     pub disk_bytes: Option<u64>,
@@ -246,6 +260,10 @@ pub struct HostSnapshot {
 /// Host-level traffic collection result. Never fabricated when observation is impossible.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TrafficReport {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub base_batch: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub focus: Option<(String,String)>,
     pub collected_at: Option<DateTime<Utc>>,
     pub conntrack_available: bool,
     pub conntrack_source: Option<String>,
@@ -261,10 +279,16 @@ pub struct TrafficReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GuestTraffic {
+    #[serde(default)]
+    pub usage: ResourceUsage,
     pub guest_id: String,
     pub guest_name: String,
     pub rx_bytes: Option<u64>,
     pub tx_bytes: Option<u64>,
+    #[serde(default)]
+    pub syn_in: u32,
+    #[serde(default)]
+    pub syn_out: u32,
     pub connection_total: u32,
     pub tcp: u32,
     pub udp: u32,
@@ -293,6 +317,8 @@ pub struct IpObservation {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FlowObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translated: Option<(String, u16)>,
     /// inbound | outbound | local
     pub direction: String,
     pub protocol: String,

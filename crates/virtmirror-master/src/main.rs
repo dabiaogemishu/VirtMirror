@@ -1,3 +1,5 @@
+mod geo;
+mod ops;
 mod ai;
 mod api;
 mod auth;
@@ -44,6 +46,12 @@ struct Cli {
     /// Public URL such as https://virtmirror.example.com (required behind reverse proxy)
     #[arg(long, env = "VIRTMIRROR_PUBLIC_URL")]
     public_url: Option<String>,
+
+    #[arg(long, env = "VIRTMIRROR_COLLECT_SECS", default_value_t = 60)]
+    collect_secs: u64,
+
+    #[arg(long, env = "VIRTMIRROR_HEARTBEAT_SECS", default_value_t = 30)]
+    heartbeat_secs: u64,
 }
 
 #[tokio::main]
@@ -87,8 +95,8 @@ async fn main() -> Result<()> {
         bin_dir: cli.bin_dir.clone(),
         admin_user: cli.admin_user.clone(),
         jwt_secret,
-        collect_interval_secs: 60,
-        heartbeat_interval_secs: 30,
+        collect_interval_secs: cli.collect_secs.clamp(5, 86400),
+        heartbeat_interval_secs: cli.heartbeat_secs.clamp(5, 86400),
         enroll_token_ttl_secs: 20 * 60,
         max_timestamp_skew_secs: 300,
         retention_days: 30,
@@ -108,6 +116,23 @@ async fn main() -> Result<()> {
         cfg: Arc::new(cfg.clone()),
     };
 
+    tokio::spawn(ops::worker(state.db.clone(),cfg.heartbeat_interval_secs));
+    let maintenance = state.db.clone();
+    let retention = cfg.retention_days;
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            let db = maintenance.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let result = db.compact_history(retention);
+                db.release_memory();
+                result
+            }).await;
+            if !matches!(result, Ok(Ok(_))) {
+                tracing::warn!("历史维护失败: {result:?}");
+            }
+        }
+    });
     let app = api::router(state);
     tracing::info!("VirtMirror 主控监听 {}", cfg.bind);
     if let Some(ref u) = cfg.public_url {
