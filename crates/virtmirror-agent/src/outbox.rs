@@ -18,7 +18,22 @@ struct Meta {
 
 pub struct Batch {
     pub id: String,
-    pub body: Vec<u8>,
+    hash: String,
+}
+
+impl Batch {
+    pub fn read(&self, dir: &Path) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let mut body = Vec::new();
+        std::fs::File::open(dir.join(format!("{}.bin", self.id)))?
+            .take(MAX_BATCH_BYTES as u64 + 1)
+            .read_to_end(&mut body)?;
+        anyhow::ensure!(
+            body.len() <= MAX_BATCH_BYTES && sha256_hex(&body) == self.hash,
+            "补传数据校验失败"
+        );
+        Ok(body)
+    }
 }
 
 pub fn enqueue(dir: &Path, id: &str, body: &[u8]) -> Result<()> {
@@ -69,9 +84,15 @@ pub fn list(dir: &Path) -> Result<Vec<Batch>> {
     metas.sort_by(|a, b| a.1.created_at.cmp(&b.1.created_at));
     let mut out = Vec::new();
     for (_, m) in metas {
-        let body_path = dir.join(format!("{}.bin", m.id));
-        if let Ok(body) = std::fs::read(&body_path) {
-            out.push(Batch { id: m.id, body });
+        if !m.id.is_empty()
+            && m.id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            out.push(Batch {
+                id: m.id,
+                hash: m.body_sha256,
+            });
         }
     }
     Ok(out)

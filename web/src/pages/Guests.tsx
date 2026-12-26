@@ -8,11 +8,20 @@ export default function Guests() {
   const [q, setQ] = useState("");
   const [kind, setKind] = useState("");
   const nav = useNavigate();
-  useEffect(() => { api<any[]>("/api/guests").then(setRows).catch(console.error); }, []);
-  const filtered = useMemo(() => rows.filter(g => {
-    const hit = !q || `${g.name} ${g.project || ""} ${g.guest_id}`.toLowerCase().includes(q.toLowerCase());
-    return hit && (!kind || g.kind === kind);
-  }), [rows, q, kind]);
+  const [page,setPage]=useState(0);
+  const [msg,setMsg]=useState("");
+  useEffect(()=>{
+    const c=new AbortController();
+    setMsg("查询中…");setRows([]);
+    const timer=window.setTimeout(()=>{
+      const params=new URLSearchParams({q:q.trim(),kind,limit:"51",offset:String(page*50)});
+      api<any[]>("/api/guests?"+params,{signal:c.signal}).then(v=>{
+        if(!c.signal.aborted){setRows(v);setMsg("");}
+      }).catch(e=>{if(!c.signal.aborted)setMsg(e.message);});
+    },250);
+    return ()=>{c.abort();clearTimeout(timer);};
+  },[q,kind,page]);
+  const filtered=rows.slice(0,50);
   return (
     <div>
       <div className="page-head">
@@ -22,8 +31,8 @@ export default function Guests() {
         </div>
       </div>
       <div className="toolbar">
-        <input placeholder="搜索名称 / 项目" value={q} onChange={e => setQ(e.target.value)} />
-        <select value={kind} onChange={e => setKind(e.target.value)}>
+        <input placeholder="搜索名称 / 项目" value={q} onChange={e => {setQ(e.target.value);setPage(0);}} />
+        <select value={kind} onChange={e => {setKind(e.target.value);setPage(0);}}>
           <option value="">全部类型</option>
           {Object.entries(kindZh).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
         </select>
@@ -37,7 +46,7 @@ export default function Guests() {
               const cap = g.capability || rec.capability;
               return (
                 <tr key={g.agent_id + g.guest_id} className="clickable" onClick={() => nav(`/guest?agent_id=${encodeURIComponent(g.agent_id)}&guest_id=${encodeURIComponent(g.guest_id)}`)}>
-                  <td><Link to={`/guest?agent_id=${encodeURIComponent(g.agent_id)}&guest_id=${encodeURIComponent(g.guest_id)}`}>{g.name}</Link></td>
+                  <td><Link to={`/guest?agent_id=${encodeURIComponent(g.agent_id)}&guest_id=${encodeURIComponent(g.guest_id)}`}>{g.name}</Link><div className="muted">{g.hostname} · {g.agent_id.slice(-8)}</div></td>
                   <td>{kindZh[g.kind] || g.kind}</td>
                   <td>{statusZh[g.status] || g.status}</td>
                   <td><span className={`badge ${cap === "collection_failed" ? "failed" : ""}`}>
@@ -52,8 +61,10 @@ export default function Guests() {
             })}
           </tbody>
         </table>
-        {filtered.length === 0 && <div className="empty">没有匹配的实例</div>}
+        {filtered.length === 0 && <div className="empty">{msg||"没有匹配的实例"}</div>}
       </div>
+      <div className="toolbar"><button disabled={!page} onClick={()=>setPage(page-1)}>上一页</button>第 {page+1} 页
+        <button disabled={rows.length<=50} onClick={()=>setPage(page+1)}>下一页</button></div>
     </div>
   );
 }

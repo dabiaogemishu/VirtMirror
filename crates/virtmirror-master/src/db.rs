@@ -189,49 +189,55 @@ CREATE TABLE IF NOT EXISTS host_traffic (
             "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('version', '2')",
             [],
         )?;
+        let _ = conn.execute("ALTER TABLE findings ADD COLUMN last_hit_at TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE findings ADD COLUMN sample_hits INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE findings ADD COLUMN coverage_gap INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE findings ADD COLUMN clear_samples INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE findings ADD COLUMN clear_since INTEGER", []);
         crate::ai::migrate_ai(&conn)?;
-        Self::dedupe_history(&conn)?;
-        Self::collapse_duplicate_hosts(&conn)?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
-        Ok(())
-    }
-
-    /// Keep one active registration per hostname. The registration that reported
-    /// most recently stays; older duplicates are revoked without touching it.
-    fn collapse_duplicate_hosts(conn: &Connection) -> Result<()> {
-        let hostnames: Vec<String> = {
-            let mut stmt = conn.prepare(
-                "SELECT hostname FROM agents WHERE revoked_at IS NULL GROUP BY hostname HAVING COUNT(*) > 1",
+        crate::ops::migrate(&conn)?;
+        let migrated: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key='stable_history_v1')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !migrated {
+            let tx = conn.unchecked_transaction()?;
+            Self::dedupe_history(&tx)?;
+            tx.execute(
+                "INSERT INTO schema_meta(key,value) VALUES('stable_history_v1','1')",
+                [],
             )?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let now = Utc::now().to_rfc3339();
-        for hostname in hostnames {
-            let ids: Vec<String> = {
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM agents
-                      WHERE hostname=?1 AND revoked_at IS NULL
-                      ORDER BY COALESCE(last_seen_at, enrolled_at) DESC, enrolled_at DESC",
-                )?;
-                let rows = stmt.query_map(params![hostname], |r| r.get(0))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for stale in ids.into_iter().skip(1) {
-                conn.execute(
-                    "UPDATE agents SET revoked_at=?1 WHERE id=?2 AND revoked_at IS NULL",
-                    params![now, stale],
-                )?;
-                conn.execute(
-                    "UPDATE guests SET deleted_at=?1 WHERE agent_id=?2 AND deleted_at IS NULL",
-                    params![now, stale],
-                )?;
-                conn.execute(
-                    "UPDATE findings SET resolved_at=?1 WHERE agent_id=?2 AND resolved_at IS NULL",
-                    params![now, stale],
-                )?;
-            }
+            tx.commit()?;
         }
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS collection_health(
+                agent_id TEXT PRIMARY KEY, observed INTEGER NOT NULL,
+                total INTEGER NOT NULL, truncated INTEGER NOT NULL,
+                inventory_ok INTEGER NOT NULL, errors INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS snapshot_clock(
+                agent_id TEXT PRIMARY KEY, collected_at TEXT NOT NULL
+            );
+            INSERT OR IGNORE INTO snapshot_clock(agent_id, collected_at)
+                SELECT id,json_extract(last_snapshot_json,'$.collected_at') FROM agents
+                WHERE json_valid(last_snapshot_json);
+            CREATE INDEX IF NOT EXISTS idx_batches_age ON ingest_batches(persisted_at);
+            CREATE INDEX IF NOT EXISTS idx_ip_search ON ip_observations(ip,last_seen);
+            CREATE INDEX IF NOT EXISTS idx_guest_order ON guests(name,agent_id,guest_id);
+        ",
+        )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
         Ok(())
     }
 
@@ -275,16 +281,6 @@ DELETE FROM config_snapshots
  WHERE id NOT IN (
    SELECT MAX(id) FROM config_snapshots GROUP BY agent_id, IFNULL(guest_id, ''), config_hash
  );
-DELETE FROM findings
- WHERE resolved_at IS NOT NULL
-   AND EXISTS (
-     SELECT 1 FROM findings open
-      WHERE open.resolved_at IS NULL
-        AND open.agent_id = findings.agent_id
-        AND IFNULL(open.guest_id, '') = IFNULL(findings.guest_id, '')
-        AND open.rule_key = findings.rule_key
-        AND IFNULL(open.actual, '') = IFNULL(findings.actual, '')
-   );
 "#,
         )?;
         Ok(())
@@ -332,6 +328,7 @@ DELETE FROM findings
                 |r| r.get(0),
             )
             .optional()?;
+        drop(conn);
         let Some(hash) = hash else {
             return Ok(false);
         };
@@ -406,11 +403,7 @@ DELETE FROM findings
         // Enroll tokens remain hashed. Rename in a later migration if needed.
         let secret_hash = secret.clone();
         let conn = self.conn.lock().unwrap();
-        // A reinstall of the same host must not leave the previous registration active.
-        conn.execute(
-            "UPDATE agents SET revoked_at=?1 WHERE hostname=?2 AND revoked_at IS NULL",
-            params![Utc::now().to_rfc3339(), hostname],
-        )?;
+        // Hostnames are display labels, not unique machine identities.
         conn.execute(
             "INSERT INTO agents(id, secret_hash, hostname, agent_version, arch, os, has_incus, has_libvirt, has_qemu, enrolled_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -484,15 +477,6 @@ DELETE FROM findings
         }
     }
 
-    pub fn mark_batch(&self, batch_id: &str, agent_id: &str, body_hash: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR IGNORE INTO ingest_batches(batch_id, agent_id, body_hash, persisted_at) VALUES(?1,?2,?3,?4)",
-            params![batch_id, agent_id, body_hash, Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
-    }
-
     pub fn touch_agent_heartbeat(
         &self,
         agent_id: &str,
@@ -511,21 +495,158 @@ DELETE FROM findings
                 agent_id
             ],
         )?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok(())
     }
 
-    pub fn apply_snapshot(
+    pub fn ingest_snapshot(
         &self,
+        agent_id: &str,
+        mut snapshot: HostSnapshot,
+        batch_id: &str,
+        body_hash: &str,
+        compact: bool,
+    ) -> Result<Option<bool>> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let old: Option<String> = tx
+            .query_row(
+                "SELECT collected_at FROM snapshot_clock WHERE agent_id=?1",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(value) = old {
+            if snapshot.collected_at
+                <= chrono::DateTime::parse_from_rfc3339(&value)?.with_timezone(&Utc)
+            {
+                return Ok(Some(false));
+            }
+        }
+        let prev = Self::previous_guests(&tx, agent_id)?;
+        // Do not treat a missing collector as a trustworthy empty inventory.
+        if prev.iter().any(|g| match g.kind {
+            virtmirror_common::GuestKind::IncusLxc
+            | virtmirror_common::GuestKind::IncusVmNat
+            | virtmirror_common::GuestKind::IncusVmOther => !snapshot.has_incus,
+            virtmirror_common::GuestKind::QemuLibvirt => !snapshot.has_libvirt,
+            _ => false,
+        }) {
+            snapshot.inventory_complete = false;
+        }
+        if snapshot
+            .guests
+            .iter()
+            .any(|g| g.capability.as_str() != "collected")
+        {
+            snapshot.inventory_complete = false;
+        }
+        if let Some(base) = snapshot.traffic.base_batch.take() {
+            if !compact {
+                return Ok(None);
+            }
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT snapshot_json FROM host_traffic JOIN vm_base ON agent=agent_id
+                    WHERE agent_id=?1 AND batch=?2",
+                    params![agent_id, base],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            let prior: virtmirror_common::TrafficReport = serde_json::from_str(&raw)?;
+            let mut changed = BTreeMap::new();
+            for row in std::mem::take(&mut snapshot.traffic.guests) {
+                if changed.insert(row.guest_id.clone(), row).is_some() {
+                    return Ok(None);
+                }
+            }
+            let observed = snapshot.traffic.collected_at;
+            for mut row in prior.guests {
+                if let Some(new) = changed.remove(&row.guest_id) {
+                    row = new;
+                } else {
+                    for ip in row.source_ips.iter_mut().chain(row.dest_ips.iter_mut()) {
+                        ip.first_seen = observed;
+                        ip.last_seen = observed;
+                    }
+                    for f in &mut row.flows {
+                        f.first_seen = observed;
+                        f.last_seen = observed;
+                    }
+                }
+                snapshot.traffic.guests.push(row);
+            }
+            if !changed.is_empty() {
+                return Ok(None);
+            }
+        }
+        if compact {
+            let ids: std::collections::BTreeSet<_> = snapshot
+                .traffic
+                .guests
+                .iter()
+                .map(|g| g.guest_id.as_str())
+                .collect();
+            if !snapshot.guests.is_empty()
+                || !snapshot.inventory_complete
+                || !snapshot.inventory_errors.is_empty()
+                || ids.len() != prev.len()
+                || ids.len() != snapshot.traffic.guests.len()
+                || prev.iter().any(|g| !ids.contains(g.id.as_str()))
+            {
+                return Ok(None);
+            }
+            snapshot.guests.clone_from(&prev);
+            if virtmirror_common::stable_inventory_hash(&snapshot) != snapshot.inventory_hash {
+                return Ok(None);
+            }
+        }
+        let (mut findings, changes) = crate::review::review_snapshot(&prev, &snapshot);
+        crate::ops::observe(&tx, agent_id, &snapshot, &mut findings, compact)?;
+        Self::apply_snapshot(&tx, agent_id, &snapshot, &findings, &changes, compact)?;
+        let rows = &snapshot.traffic.guests;
+        tx.execute(
+            "INSERT OR REPLACE INTO collection_health
+            (agent_id,observed,total,truncated,inventory_ok,errors) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                agent_id,
+                rows.iter()
+                    .filter(|g| g.traffic_capability == "collected")
+                    .count() as i64,
+                snapshot.guests.len() as i64,
+                rows.iter().filter(|g| g.truncated).count() as i64,
+                snapshot.inventory_complete,
+                snapshot.inventory_errors.len() as i64
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO vm_base VALUES(?1,?2)",
+            params![agent_id, batch_id],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO snapshot_clock(agent_id,collected_at) VALUES(?1,?2)",
+            params![agent_id, snapshot.collected_at.to_rfc3339()],
+        )?;
+        tx.execute("INSERT INTO ingest_batches(batch_id,agent_id,body_hash,persisted_at) VALUES(?1,?2,?3,?4)",
+            params![batch_id, agent_id, body_hash, Utc::now().to_rfc3339()])?;
+        tx.commit()?;
+        Ok(Some(true))
+    }
+
+    fn apply_snapshot(
+        tx: &rusqlite::Transaction<'_>,
         agent_id: &str,
         snapshot: &HostSnapshot,
         findings: &[Finding],
         changes: &[ChangeEvent],
+        compact: bool,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let tx = conn.unchecked_transaction()?;
         let now = Utc::now().to_rfc3339();
-        let snap_json = serde_json::to_string(snapshot)?;
+        // Full traffic lives in host_traffic. Avoid rewriting a second large JSON
+        // blob on every heartbeat, and keep connections out of config history.
+        let snap_json = serde_json::json!({"collected_at":snapshot.collected_at}).to_string();
         // Recompute on the master so an older agent cannot reintroduce volatile hashes.
         let inventory_hash = virtmirror_common::stable_inventory_hash(snapshot);
 
@@ -545,109 +666,130 @@ DELETE FROM findings
             ],
         )?;
 
-        // Store host config snapshot only when the stable configuration hash changed.
-        let prev_host_hash: Option<String> = tx
-            .query_row(
-                "SELECT config_hash FROM config_snapshots WHERE agent_id=?1 AND guest_id IS NULL ORDER BY id DESC LIMIT 1",
-                params![agent_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if prev_host_hash.as_deref() != Some(inventory_hash.as_str()) {
-            tx.execute(
-                "INSERT INTO config_snapshots(agent_id, guest_id, config_hash, snapshot_json, created_at) VALUES(?1,NULL,?2,?3,?4)",
-                params![agent_id, inventory_hash, snap_json, now],
-            )?;
-        }
-
-        let seen_ids: Vec<String> = snapshot.guests.iter().map(|g| g.id.clone()).collect();
-
-        for g in &snapshot.guests {
-            let rec = serde_json::to_string(g)?;
-            let exists: Option<String> = tx
+        if !compact {
+            // Store host config snapshot only when the stable configuration hash changed.
+            let prev_host_hash: Option<String> = tx
                 .query_row(
-                    "SELECT config_hash FROM guests WHERE agent_id=?1 AND guest_id=?2",
-                    params![agent_id, g.id],
+                    "SELECT config_hash FROM config_snapshots WHERE agent_id=?1 AND guest_id IS NULL ORDER BY id DESC LIMIT 1",
+                    params![agent_id],
                     |r| r.get(0),
                 )
                 .optional()?;
-            let config_changed = exists.as_deref() != Some(g.raw_config_hash.as_str());
-            if exists.is_some() {
+            if prev_host_hash.as_deref() != Some(inventory_hash.as_str()) {
+                let snap_json=serde_json::json!({
+                    "guests":snapshot.guests, "listening_ports":snapshot.listening_ports,
+                    "firewall_rules":snapshot.firewall_rules,"collected_at":snapshot.collected_at,
+                    "udp_ephemeral_low":snapshot.udp_ephemeral_low,"udp_ephemeral_high":snapshot.udp_ephemeral_high
+                }).to_string();
                 tx.execute(
-                    "UPDATE guests SET name=?1, project=?2, kind=?3, status=?4, autostart=?5, config_hash=?6,
-                     capability=?7, capability_note=?8, record_json=?9, last_seen_at=?10, deleted_at=NULL
-                     WHERE agent_id=?11 AND guest_id=?12",
-                    params![
-                        g.name,
-                        g.project,
-                        g.kind.as_str(),
-                        g.status.as_str(),
-                        g.autostart.map(|b| b as i64),
-                        g.raw_config_hash,
-                        g.capability.as_str(),
-                        g.capability_note,
-                        rec,
-                        now,
-                        agent_id,
-                        g.id
-                    ],
-                )?;
-            } else {
-                tx.execute(
-                    "INSERT INTO guests(agent_id, guest_id, name, project, kind, status, autostart, config_hash,
-                     capability, capability_note, record_json, first_seen_at, last_seen_at)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
-                    params![
-                        agent_id,
-                        g.id,
-                        g.name,
-                        g.project,
-                        g.kind.as_str(),
-                        g.status.as_str(),
-                        g.autostart.map(|b| b as i64),
-                        g.raw_config_hash,
-                        g.capability.as_str(),
-                        g.capability_note,
-                        rec,
-                        now
-                    ],
+                    "INSERT INTO config_snapshots(agent_id, guest_id, config_hash, snapshot_json, created_at) VALUES(?1,NULL,?2,?3,?4)",
+                    params![agent_id, inventory_hash, snap_json, now],
                 )?;
             }
-            if config_changed {
-                tx.execute(
-                    "INSERT INTO config_snapshots(agent_id, guest_id, config_hash, snapshot_json, created_at) VALUES(?1,?2,?3,?4,?5)",
-                    params![agent_id, g.id, g.raw_config_hash, rec, now],
-                )?;
-            }
-        }
 
-        // Only mark missing guests when inventory is complete & trustworthy
-        if snapshot.inventory_complete {
-            if seen_ids.is_empty() {
-                tx.execute(
-                    "UPDATE guests SET deleted_at=?1 WHERE agent_id=?2 AND deleted_at IS NULL",
-                    params![now, agent_id],
-                )?;
-            } else {
-                let placeholders: Vec<String> = seen_ids.iter().map(|_| "?".into()).collect();
-                let sql = format!(
-                    "UPDATE guests SET deleted_at=?1 WHERE agent_id=?2 AND deleted_at IS NULL AND guest_id NOT IN ({})",
-                    placeholders.join(",")
-                );
-                let mut stmt = tx.prepare(&sql)?;
-                let mut vals: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-                vals.push(Box::new(now.clone()));
-                vals.push(Box::new(agent_id.to_string()));
-                for id in &seen_ids {
-                    vals.push(Box::new(id.clone()));
+            let seen_ids: Vec<String> = snapshot.guests.iter().map(|g| g.id.clone()).collect();
+
+            for g in &snapshot.guests {
+                if g.capability.as_str() == "collection_failed"
+                    && tx.query_row("SELECT EXISTS(SELECT 1 FROM guests WHERE agent_id=?1 AND guest_id=?2 AND deleted_at IS NULL)",
+                        params![agent_id, g.id], |r| r.get::<_,bool>(0))? {
+                    continue;
                 }
-                let refs: Vec<&dyn rusqlite::types::ToSql> =
-                    vals.iter().map(|v| v.as_ref()).collect();
-                stmt.execute(refs.as_slice())?;
+                let rec = serde_json::to_string(g)?;
+                let exists: Option<String> = tx
+                    .query_row(
+                        "SELECT config_hash FROM guests WHERE agent_id=?1 AND guest_id=?2",
+                        params![agent_id, g.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let config_changed = exists.as_deref() != Some(g.raw_config_hash.as_str());
+                if exists.is_some() {
+                    tx.execute(
+                        "UPDATE guests SET name=?1, project=?2, kind=?3, status=?4, autostart=?5, config_hash=?6,
+                         capability=?7, capability_note=?8, record_json=?9, last_seen_at=?10, deleted_at=NULL
+                         WHERE agent_id=?11 AND guest_id=?12",
+                        params![
+                            g.name,
+                            g.project,
+                            g.kind.as_str(),
+                            g.status.as_str(),
+                            g.autostart.map(|b| b as i64),
+                            g.raw_config_hash,
+                            g.capability.as_str(),
+                            g.capability_note,
+                            rec,
+                            now,
+                            agent_id,
+                            g.id
+                        ],
+                    )?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO guests(agent_id, guest_id, name, project, kind, status, autostart, config_hash,
+                         capability, capability_note, record_json, first_seen_at, last_seen_at)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
+                        params![
+                            agent_id,
+                            g.id,
+                            g.name,
+                            g.project,
+                            g.kind.as_str(),
+                            g.status.as_str(),
+                            g.autostart.map(|b| b as i64),
+                            g.raw_config_hash,
+                            g.capability.as_str(),
+                            g.capability_note,
+                            rec,
+                            now
+                        ],
+                    )?;
+                }
+                if config_changed {
+                    tx.execute(
+                        "INSERT INTO config_snapshots(agent_id, guest_id, config_hash, snapshot_json, created_at) VALUES(?1,?2,?3,?4,?5)",
+                        params![agent_id, g.id, g.raw_config_hash, rec, now],
+                    )?;
+                }
+            }
+
+            // Only mark missing guests when inventory is complete & trustworthy
+            if snapshot.inventory_complete {
+                if seen_ids.is_empty() {
+                    tx.execute(
+                        "UPDATE guests SET deleted_at=?1 WHERE agent_id=?2 AND deleted_at IS NULL",
+                        params![now, agent_id],
+                    )?;
+                } else {
+                    let placeholders: Vec<String> = seen_ids.iter().map(|_| "?".into()).collect();
+                    let sql = format!(
+                        "UPDATE guests SET deleted_at=?1 WHERE agent_id=?2 AND deleted_at IS NULL AND guest_id NOT IN ({})",
+                        placeholders.join(",")
+                    );
+                    let mut stmt = tx.prepare(&sql)?;
+                    let mut vals: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+                    vals.push(Box::new(now.clone()));
+                    vals.push(Box::new(agent_id.to_string()));
+                    for id in &seen_ids {
+                        vals.push(Box::new(id.clone()));
+                    }
+                    let refs: Vec<&dyn rusqlite::types::ToSql> =
+                        vals.iter().map(|v| v.as_ref()).collect();
+                    stmt.execute(refs.as_slice())?;
+                }
             }
         }
 
         // Keep unchanged open findings in place. Resolve only those no longer observed.
+        // The numeric actual value is a sample, not the identity of a traffic incident.
+        let discriminator = |rule: &str, actual: String| {
+            if rule.starts_with("traffic.") {
+                String::new()
+            } else {
+                actual
+            }
+        };
+        let sample_time = snapshot.collected_at.to_rfc3339();
         let mut open_ids: BTreeMap<(String, String, String), i64> = BTreeMap::new();
         {
             let mut stmt = tx.prepare(
@@ -665,20 +807,35 @@ DELETE FROM findings
             })?;
             for row in rows {
                 let (id, gid, rule, actual, title) = row?;
-                open_ids.insert((gid, rule, actual.unwrap_or(title)), id);
+                let value = discriminator(&rule, actual.unwrap_or(title));
+                open_ids.insert((gid, rule, value), id);
             }
         }
-        let mut seen_ids = Vec::new();
+
         for f in findings {
             let key = (
                 f.guest_id.clone().unwrap_or_default(),
                 f.rule_key.clone(),
-                f.actual.clone().unwrap_or_else(|| f.title.clone()),
+                discriminator(
+                    &f.rule_key,
+                    f.actual.clone().unwrap_or_else(|| f.title.clone()),
+                ),
             );
             if let Some(id) = open_ids.remove(&key) {
+                if matches!(
+                    f.severity,
+                    virtmirror_common::Severity::High | virtmirror_common::Severity::Critical
+                ) && tx.query_row(
+                    "SELECT severity='info' FROM findings WHERE id=?1",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    crate::ops::notify(tx, agent_id, f)?;
+                }
                 tx.execute(
                     "UPDATE findings SET guest_name=?1, rule_version=?2, severity=?3, title=?4, detail=?5,
-                     expected=?6, actual=?7, category=?8, evidence_json=?9 WHERE id=?10",
+                     expected=?6, actual=?7, category=?8, evidence_json=?9,
+                     last_hit_at=?11, sample_hits=sample_hits+1, coverage_gap=0,clear_samples=0,clear_since=NULL WHERE id=?10",
                     params![
                         f.guest_name,
                         f.rule_version as i64,
@@ -689,11 +846,11 @@ DELETE FROM findings
                         f.actual,
                         f.category,
                         f.evidence.as_ref().map(|v| v.to_string()),
-                        id
+                        id, sample_time
                     ],
                 )?;
-                seen_ids.push(id);
             } else {
+                crate::ops::notify(tx, agent_id, f)?;
                 tx.execute(
                     "INSERT INTO findings(agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, category, evidence_json, review_status)
                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'pending')",
@@ -708,22 +865,77 @@ DELETE FROM findings
                         f.detail,
                         f.expected,
                         f.actual,
-                        f.detected_at.to_rfc3339(),
+                        sample_time,
                         f.category,
                         f.evidence.as_ref().map(|v| v.to_string())
                     ],
                 )?;
             }
         }
-        for id in open_ids.values() {
+        // Absence is meaningful only for a successful, sufficiently complete collector.
+        for ((gid, rule, _), id) in &open_ids {
+            let traffic = snapshot.traffic.guests.iter().find(|t| &t.guest_id == gid);
+            let covered = if !snapshot.inventory_complete {
+                false
+            } else if rule.starts_with("window.") {
+                traffic.is_some_and(|t| match rule.as_str() {
+                    "window.cpu" => t.usage.cpu_percent.is_some(),
+                    "window.tx" => t.usage.tx_mbps.is_some(),
+                    "window.pps" => t.usage.tx_pps.is_some(),
+                    _ => t.traffic_capability == "collected" && !t.truncated,
+                })
+            } else if rule.starts_with("traffic.") {
+                snapshot.traffic.conntrack_available
+                    && !snapshot.traffic.truncated
+                    && traffic.is_some_and(|t| !t.truncated && t.traffic_capability == "collected")
+            } else if rule.starts_with("process.") {
+                if gid.is_empty() {
+                    snapshot
+                        .traffic
+                        .host_process_note
+                        .as_deref()
+                        .is_some_and(|v| !v.starts_with("partial:"))
+                } else {
+                    traffic.is_some_and(|t| t.process_capability == "collected")
+                }
+            } else if rule.starts_with("host.") {
+                snapshot.inventory_errors.is_empty()
+            } else {
+                true
+            };
+            if !covered {
+                tx.execute("UPDATE findings SET coverage_gap=1,clear_samples=0,clear_since=NULL WHERE id=?1 AND coverage_gap=0", params![id])?;
+                continue;
+            }
+            if rule.starts_with("traffic.")
+                || rule.starts_with("process.")
+                || rule.starts_with("window.")
+            {
+                let ts = snapshot.collected_at.timestamp();
+                tx.execute(
+                    "UPDATE findings SET clear_since=coalesce(clear_since,?2),
+                    clear_samples=clear_samples+1,coverage_gap=0 WHERE id=?1",
+                    params![id, ts],
+                )?;
+                tx.execute(
+                    "UPDATE findings SET resolved_at=?2 WHERE id=?1 AND clear_samples>=3
+                    AND clear_since<=?3",
+                    params![id, sample_time, ts - 600],
+                )?;
+                continue;
+            }
             tx.execute(
-                "UPDATE findings SET resolved_at=?1 WHERE id=?2",
+                "UPDATE findings SET resolved_at=?1, coverage_gap=0 WHERE id=?2",
                 params![now, id],
             )?;
         }
-        let _ = seen_ids;
 
-        self.persist_traffic_tx(&tx, agent_id, snapshot, &now)?;
+        let observed = snapshot
+            .traffic
+            .collected_at
+            .unwrap_or(snapshot.collected_at)
+            .to_rfc3339();
+        Self::persist_traffic_tx(tx, agent_id, snapshot, &observed)?;
 
         for c in changes {
             tx.execute(
@@ -743,14 +955,10 @@ DELETE FROM findings
             )?;
         }
 
-        tx.commit()?;
-        // Passive checkpoint avoids rewriting the whole WAL on every report.
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok(())
     }
 
-    pub fn previous_guests(&self, agent_id: &str) -> Result<Vec<GuestRecord>> {
-        let conn = self.conn.lock().unwrap();
+    fn previous_guests(conn: &Connection, agent_id: &str) -> Result<Vec<GuestRecord>> {
         let mut stmt = conn
             .prepare("SELECT record_json FROM guests WHERE agent_id=?1 AND deleted_at IS NULL")?;
         let rows = stmt.query_map(params![agent_id], |r| {
@@ -773,8 +981,12 @@ DELETE FROM findings
             "SELECT id, hostname, label, agent_version, arch, os, has_incus, has_libvirt, has_qemu,
                     inventory_hash, last_seen_at, enrolled_at, revoked_at,
                     (SELECT COUNT(*) FROM guests g WHERE g.agent_id=agents.id AND g.deleted_at IS NULL) as guest_count,
-                    (SELECT COUNT(*) FROM findings f WHERE f.agent_id=agents.id AND f.resolved_at IS NULL) as open_findings
-             FROM agents WHERE revoked_at IS NULL ORDER BY hostname",
+                    (SELECT COUNT(*) FROM findings f WHERE f.agent_id=agents.id AND f.resolved_at IS NULL) as open_findings,
+                    c.collected_at,h.observed,h.total,h.truncated,h.inventory_ok,h.errors,
+                    (SELECT json_extract(body,'$.group') FROM vm_policy WHERE agent=agents.id)
+             FROM agents LEFT JOIN snapshot_clock c ON c.agent_id=agents.id
+             LEFT JOIN collection_health h ON h.agent_id=agents.id
+             WHERE revoked_at IS NULL ORDER BY hostname,agents.id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(serde_json::json!({
@@ -793,6 +1005,14 @@ DELETE FROM findings
                 "revoked_at": r.get::<_, Option<String>>(12)?,
                 "guest_count": r.get::<_, i64>(13)?,
                 "open_findings": r.get::<_, i64>(14)?,
+                "collected_at": r.get::<_, Option<String>>(15)?,
+                "observed": r.get::<_, Option<i64>>(16)?,
+                "sample_total": r.get::<_, Option<i64>>(17)?,
+                "truncated": r.get::<_, Option<i64>>(18)?,
+                "inventory_ok": r.get::<_, Option<bool>>(19)?,
+                "errors": r.get::<_, Option<i64>>(20)?,
+                "group": r.get::<_, Option<String>>(21)?,
+
             }))
         })?;
         let mut out = Vec::new();
@@ -803,16 +1023,24 @@ DELETE FROM findings
     }
 
     pub fn list_guests(&self, agent_id: Option<&str>) -> Result<Vec<serde_json::Value>> {
+        self.guest_page(agent_id, "", "", 0, -1)
+    }
+
+    pub fn guest_page(
+        &self,
+        agent_id: Option<&str>,
+        search: &str,
+        kind: &str,
+        offset: u32,
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
-        let sql = if agent_id.is_some() {
-            "SELECT agent_id, guest_id, name, project, kind, status, autostart, config_hash, capability, capability_note, record_json, last_seen_at
-             FROM guests WHERE deleted_at IS NULL AND agent_id=?1 ORDER BY name"
-        } else {
-            "SELECT agent_id, guest_id, name, project, kind, status, autostart, config_hash, capability, capability_note, record_json, last_seen_at
-             FROM guests WHERE deleted_at IS NULL
-               AND agent_id IN (SELECT id FROM agents WHERE revoked_at IS NULL)
-             ORDER BY name"
-        };
+        let sql="SELECT g.agent_id,g.guest_id,g.name,g.project,g.kind,g.status,g.autostart,g.config_hash,
+            g.capability,g.capability_note,g.record_json,g.last_seen_at,a.hostname
+            FROM guests g JOIN agents a ON a.id=g.agent_id WHERE g.deleted_at IS NULL AND a.revoked_at IS NULL
+            AND (?1 IS NULL OR g.agent_id=?1) AND (?2='' OR g.kind=?2)
+            AND (?3='' OR instr(lower(g.name||' '||coalesce(g.project,'')||' '||g.guest_id||' '||a.hostname),lower(?3))>0)
+            ORDER BY g.name,g.agent_id,g.guest_id LIMIT ?4 OFFSET ?5";
         let mut stmt = conn.prepare(sql)?;
         let map_row = |r: &rusqlite::Row| -> rusqlite::Result<serde_json::Value> {
             let record_json: String = r.get(10)?;
@@ -829,19 +1057,14 @@ DELETE FROM findings
                 "config_hash": r.get::<_, String>(7)?,
                 "capability": r.get::<_, String>(8)?,
                 "capability_note": r.get::<_, Option<String>>(9)?,
-                "record": record,
+                "hostname":r.get::<_,String>(12)?,
+                "record": {"spec":record["spec"],"rx_bytes":record["rx_bytes"],"tx_bytes":record["tx_bytes"]},
                 "last_seen_at": r.get::<_, String>(11)?,
             }))
         };
         let mut out = Vec::new();
-        if let Some(aid) = agent_id {
-            for row in stmt.query_map(params![aid], map_row)? {
-                out.push(row?);
-            }
-        } else {
-            for row in stmt.query_map([], map_row)? {
-                out.push(row?);
-            }
+        for row in stmt.query_map(params![agent_id, kind, search, limit, offset], map_row)? {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -849,13 +1072,13 @@ DELETE FROM findings
     pub fn list_findings(&self, open_only: bool) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
         let sql = if open_only {
-            "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at, category, evidence_json, review_status, review_note, reviewed_at
+            "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at, category, evidence_json, review_status, review_note, reviewed_at, last_hit_at, sample_hits, coverage_gap,clear_samples
              FROM findings WHERE resolved_at IS NULL
                AND agent_id IN (SELECT id FROM agents WHERE revoked_at IS NULL)
-             ORDER BY detected_at DESC LIMIT 800"
+             ORDER BY COALESCE(last_hit_at,detected_at) DESC, id DESC LIMIT 800"
         } else {
-            "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at, category, evidence_json, review_status, review_note, reviewed_at
-             FROM findings ORDER BY detected_at DESC LIMIT 800"
+            "SELECT id, agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, resolved_at, category, evidence_json, review_status, review_note, reviewed_at, last_hit_at, sample_hits, coverage_gap,clear_samples
+             FROM findings ORDER BY COALESCE(last_hit_at,detected_at) DESC, id DESC LIMIT 800"
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| {
@@ -879,6 +1102,10 @@ DELETE FROM findings
                 "review_status": r.get::<_, Option<String>>(15)?.unwrap_or_else(|| "pending".into()),
                 "review_note": r.get::<_, Option<String>>(16)?,
                 "reviewed_at": r.get::<_, Option<String>>(17)?,
+                "last_hit_at": r.get::<_, Option<String>>(18)?,
+                "sample_hits": r.get::<_, i64>(19)?,
+                "coverage_gap": r.get::<_, bool>(20)?,
+                "clear_samples": r.get::<_,i64>(21)?,
             }))
         })?;
         let mut out = Vec::new();
@@ -967,6 +1194,17 @@ DELETE FROM findings
     pub fn compact_history(&self, retention_days: i64) -> Result<u64> {
         let cutoff = (Utc::now() - Duration::days(retention_days)).to_rfc3339();
         let conn = self.conn.lock().unwrap();
+        crate::ops::prune(&conn)?;
+        if std::env::var("VM_TRIM_ARCHIVE").as_deref() == Ok("1") {
+            conn.execute(
+                "DELETE FROM changes WHERE detected_at < ?1",
+                params![cutoff],
+            )?;
+            conn.execute(
+                "DELETE FROM ai_reviews WHERE created_at < ?1",
+                params![cutoff],
+            )?;
+        }
         let mut n = 0u64;
         n += conn.execute(
             "DELETE FROM config_snapshots WHERE created_at < ?1 AND id NOT IN (
@@ -984,11 +1222,14 @@ DELETE FROM findings
             "DELETE FROM ip_observations WHERE last_seen < ?1",
             params![ip_cut],
         )? as u64;
+        n += conn.execute(
+            "DELETE FROM ingest_batches WHERE persisted_at < ?1",
+            params![cutoff],
+        )? as u64;
         Ok(n)
     }
 
     fn persist_traffic_tx(
-        &self,
         tx: &rusqlite::Transaction<'_>,
         agent_id: &str,
         snapshot: &HostSnapshot,
@@ -1007,51 +1248,85 @@ DELETE FROM findings
                  ON CONFLICT(agent_id, guest_id) DO UPDATE SET snapshot_json=excluded.snapshot_json, updated_at=excluded.updated_at",
                 params![agent_id, g.guest_id, rec, now],
             )?;
-            merge_ips(tx, agent_id, &g.guest_id, "source", &g.source_ips, now)?;
-            merge_ips(tx, agent_id, &g.guest_id, "dest", &g.dest_ips, now)?;
-            prune_ips(tx, agent_id, &g.guest_id, "source")?;
-            prune_ips(tx, agent_id, &g.guest_id, "dest")?;
+            for (dir, ips) in [("source", &g.source_ips), ("dest", &g.dest_ips)] {
+                if !ips.is_empty() {
+                    merge_ips(tx, agent_id, &g.guest_id, dir, ips, now)?;
+                    prune_ips(tx, agent_id, &g.guest_id, dir)?;
+                }
+            }
         }
         Ok(())
     }
 
-    pub fn list_traffic(&self, agent_id: Option<&str>) -> Result<Vec<serde_json::Value>> {
+    pub fn list_traffic(
+        &self,
+        agent: Option<&str>,
+        search: &str,
+        ip: Option<String>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
-        let sql = if agent_id.is_some() {
-            "SELECT t.agent_id, t.guest_id, t.snapshot_json, t.updated_at, g.name, g.kind, g.status
-             FROM guest_traffic t LEFT JOIN guests g ON g.agent_id=t.agent_id AND g.guest_id=t.guest_id
-             WHERE t.agent_id=?1 ORDER BY g.name"
+        // Historical IP results may refer to archived instances. Keep them separate
+        // from the live view and do not infer port ownership from summary counts.
+        let sql = if ip.is_some() {
+            "SELECT o.agent_id,o.guest_id,g.name,g.kind,a.hostname,o.last_seen,
+                    o.direction,o.first_seen,o.hit_count,g.deleted_at,a.revoked_at
+             FROM ip_observations o JOIN agents a ON a.id=o.agent_id
+             JOIN guests g ON g.agent_id=o.agent_id AND g.guest_id=o.guest_id
+             WHERE o.ip=?1 AND (?2 IS NULL OR o.agent_id=?2)
+               AND instr(lower(g.name || ' ' || g.guest_id || ' ' || a.hostname),lower(?3))>0
+             ORDER BY o.last_seen DESC,o.agent_id,o.guest_id,o.direction LIMIT ?4 OFFSET ?5"
         } else {
-            "SELECT t.agent_id, t.guest_id, t.snapshot_json, t.updated_at, g.name, g.kind, g.status
-             FROM guest_traffic t LEFT JOIN guests g ON g.agent_id=t.agent_id AND g.guest_id=t.guest_id
-             ORDER BY g.name"
+            "SELECT t.agent_id,t.guest_id,g.name,g.kind,a.hostname,t.updated_at,t.snapshot_json
+             FROM guests g JOIN agents a ON a.id=g.agent_id
+             JOIN guest_traffic t ON t.agent_id=g.agent_id AND t.guest_id=g.guest_id
+             WHERE ?1 IS NULL AND g.deleted_at IS NULL AND a.revoked_at IS NULL
+               AND (?2 IS NULL OR t.agent_id=?2)
+               AND instr(lower(g.name || ' ' || g.guest_id || ' ' || a.hostname),lower(?3))>0
+             ORDER BY g.name,g.agent_id,g.guest_id LIMIT ?4 OFFSET ?5"
         };
         let mut stmt = conn.prepare(sql)?;
-        let map_row = |r: &rusqlite::Row| -> rusqlite::Result<serde_json::Value> {
-            let snap: String = r.get(2)?;
-            let traffic: serde_json::Value =
-                serde_json::from_str(&snap).unwrap_or(serde_json::Value::Null);
-            Ok(serde_json::json!({
-                "agent_id": r.get::<_, String>(0)?,
-                "guest_id": r.get::<_, String>(1)?,
-                "updated_at": r.get::<_, String>(3)?,
-                "name": r.get::<_, Option<String>>(4)?,
-                "kind": r.get::<_, Option<String>>(5)?,
-                "status": r.get::<_, Option<String>>(6)?,
-                "traffic": traffic,
-            }))
-        };
-        let mut out = Vec::new();
-        if let Some(aid) = agent_id {
-            for row in stmt.query_map(params![aid], map_row)? {
-                out.push(row?);
+        let rows = stmt.query_map(params![ip, agent, search, limit, offset], |r| {
+            let mut row = serde_json::json!({
+                "agent_id": r.get::<_,String>(0)?, "guest_id": r.get::<_,String>(1)?,
+                "name": r.get::<_,String>(2)?, "kind": r.get::<_,String>(3)?,
+                "hostname": r.get::<_,String>(4)?, "updated_at": r.get::<_,String>(5)?,
+            });
+            if ip.is_some() {
+                row["direction"] = r.get::<_, String>(6)?.into();
+                row["first_seen"] = r.get::<_, String>(7)?.into();
+                row["hits"] = r.get::<_, i64>(8)?.into();
+                row["archived"] = (r.get::<_, Option<String>>(9)?.is_some()
+                    || r.get::<_, Option<String>>(10)?.is_some())
+                .into();
+            } else {
+                let raw: String = r.get(6)?;
+                let t: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                let mut summary = serde_json::Map::new();
+                for key in [
+                    "usage",
+                    "connection_total",
+                    "traffic_capability",
+                    "traffic_note",
+                    "truncated",
+                    "rx_bytes",
+                    "tx_bytes",
+                    "process_capability",
+                    "process_note",
+                ] {
+                    summary.insert(key.to_owned(), t[key].clone());
+                }
+                for key in ["source_ips", "dest_ips"] {
+                    let ips = t[key].as_array();
+                    summary.insert(format!("{key}_count"), ips.map_or(0, Vec::len).into());
+                    summary.insert(format!("{key}_top"), t[key][0]["ip"].clone());
+                }
+                row["traffic"] = summary.into();
             }
-        } else {
-            for row in stmt.query_map([], map_row)? {
-                out.push(row?);
-            }
-        }
-        Ok(out)
+            Ok(row)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn guest_detail(
@@ -1139,24 +1414,36 @@ DELETE FROM findings
         Ok(row.map(|(s, t)| {
             serde_json::json!({
                 "updated_at": t,
-                "traffic": serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null),
+                "traffic": serde_json::from_str::<serde_json::Value>(&s).map(|mut t|{
+                    if let Some(object)=t.as_object_mut(){object.remove("guests");}
+                    t
+                }).unwrap_or(serde_json::Value::Null),
             })
         }))
     }
 
-    pub fn review_finding(&self, id: i64, status: &str, note: Option<&str>) -> Result<()> {
+    pub fn review_finding(
+        &self,
+        id: i64,
+        status: &str,
+        note: Option<&str>,
+        actor: &str,
+    ) -> Result<()> {
         let allowed = ["pending", "confirmed", "false_positive", "accepted"];
         if !allowed.contains(&status) {
             anyhow::bail!("无效复核状态");
         }
         let conn = self.conn.lock().unwrap();
-        let n = conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        let n = tx.execute(
             "UPDATE findings SET review_status=?1, review_note=?2, reviewed_at=?3 WHERE id=?4",
             params![status, note, Utc::now().to_rfc3339(), id],
         )?;
         if n == 0 {
             anyhow::bail!("发现不存在");
         }
+        crate::ops::log(&tx, actor, status, &id.to_string(), note.unwrap_or(""))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1315,12 +1602,12 @@ mod tests {
         db.migrate().unwrap();
         let s = snap("cfg-host", "cfg-guest");
         let f = finding();
-        db.apply_snapshot("agt", &s, std::slice::from_ref(&f), &[])
-            .unwrap();
-        db.apply_snapshot("agt", &s, std::slice::from_ref(&f), &[])
-            .unwrap();
-        db.apply_snapshot("agt", &s, &[f], &[]).unwrap();
         let conn = db.conn.lock().unwrap();
+        for _ in 0..3 {
+            let tx = conn.unchecked_transaction().unwrap();
+            Db::apply_snapshot(&tx, "agt", &s, std::slice::from_ref(&f), &[], false).unwrap();
+            tx.commit().unwrap();
+        }
         let snaps: i64 = conn
             .query_row("SELECT COUNT(*) FROM config_snapshots", [], |r| r.get(0))
             .unwrap();
@@ -1406,6 +1693,11 @@ mod tests {
                 .unwrap();
             }
         }
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM schema_meta WHERE key='stable_history_v1'", [])
+            .unwrap();
         db.migrate().unwrap();
         let conn = db.conn.lock().unwrap();
         let snaps: i64 = conn
@@ -1485,6 +1777,11 @@ mod tests {
                 .unwrap();
             }
         }
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM schema_meta WHERE key='stable_history_v1'", [])
+            .unwrap();
         db.migrate().unwrap();
         let conn = db.conn.lock().unwrap();
         let snaps: i64 = conn
@@ -1498,7 +1795,7 @@ mod tests {
     }
 
     #[test]
-    fn reenroll_same_hostname_revokes_previous_agent() {
+    fn same_hostname_does_not_revoke_another_agent() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
         db.migrate().unwrap();
@@ -1515,8 +1812,8 @@ mod tests {
             .unwrap();
         assert_ne!(first, second);
         let listed = db.list_agents().unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0]["id"], second);
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|r| r["id"] == second));
         let conn = db.conn.lock().unwrap();
         let revoked: Option<String> = conn
             .query_row(
@@ -1525,11 +1822,11 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(revoked.is_some());
+        assert!(revoked.is_none());
     }
 
     #[test]
-    fn startup_keeps_the_registration_that_reported_last() {
+    fn startup_preserves_distinct_agents_with_same_name() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
         db.migrate().unwrap();
@@ -1556,10 +1853,130 @@ mod tests {
         }
         db.migrate().unwrap();
         let listed = db.list_agents().unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0]["id"], "agt_new");
+        assert_eq!(listed.len(), 2);
         let guests = db.list_guests(None).unwrap();
         assert_eq!(guests.len(), 1);
         assert_eq!(guests[0]["agent_id"], "agt_new");
+    }
+
+    #[test]
+    fn stale_or_unmatched_reports_cannot_replace_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("clock.db")).unwrap();
+        db.migrate().unwrap();
+        let (id, _) = db
+            .create_agent("node", "1", "amd64", "linux", &AgentCapabilities::default())
+            .unwrap();
+        let current = snap("host", "guest");
+        let mut other = current.clone();
+        assert_eq!(
+            db.ingest_snapshot(&id, current, "one", "a", false).unwrap(),
+            Some(true)
+        );
+        other.guests.clear();
+        other.collected_at -= Duration::seconds(60);
+        assert_eq!(
+            db.ingest_snapshot(&id, other.clone(), "two", "b", false)
+                .unwrap(),
+            Some(false)
+        );
+        other.collected_at += Duration::seconds(120);
+        assert_eq!(
+            db.ingest_snapshot(&id, other, "three", "c", true).unwrap(),
+            None
+        );
+        assert_eq!(db.list_guests(Some(&id)).unwrap().len(), 1);
+        assert_eq!(db.batch_already_persisted("one", "a").unwrap(), Some(true));
+    }
+
+    #[test]
+    fn changing_traffic_value_and_missing_coverage_preserve_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("risk.db")).unwrap();
+        db.migrate().unwrap();
+        let s = snap("host", "guest");
+        let mut f = finding();
+        f.rule_key = "traffic.connection_pressure".into();
+        let conn = db.conn.lock().unwrap();
+        for value in [Some("401"), Some("512"), None] {
+            let tx = conn.unchecked_transaction().unwrap();
+            f.actual = value.map(str::to_owned);
+            let findings = if value.is_some() {
+                std::slice::from_ref(&f)
+            } else {
+                &[]
+            };
+            Db::apply_snapshot(&tx, "agt", &s, findings, &[], false).unwrap();
+            tx.commit().unwrap();
+        }
+        drop(conn);
+        let rows = db.list_findings(false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sample_hits"], 2);
+        assert_eq!(rows[0]["coverage_gap"], true);
+        assert!(rows[0]["resolved_at"].is_null());
+    }
+
+    #[test]
+    fn delta_requires_acknowledged_base_and_keeps_unchanged_guests() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("delta.db")).unwrap();
+        db.migrate().unwrap();
+        let (id, _) = db
+            .create_agent("abc", "1", "amd64", "linux", &AgentCapabilities::default())
+            .unwrap();
+        let mut s = snap("host", "asset");
+        let gid = s.guests[0].id.clone();
+        s.traffic.guests.push(virtmirror_common::GuestTraffic {
+            guest_id: gid.clone(),
+            traffic_capability: "collected".into(),
+            connection_total: 18,
+            ..Default::default()
+        });
+        s.inventory_hash = virtmirror_common::stable_inventory_hash(&s);
+        assert_eq!(
+            db.ingest_snapshot(&id, s.clone(), "first", "h1", false)
+                .unwrap(),
+            Some(true)
+        );
+        s.collected_at += Duration::seconds(120);
+        s.guests.clear();
+        s.traffic.guests.clear();
+        s.traffic.base_batch = Some("wrong".into());
+        assert_eq!(
+            db.ingest_snapshot(&id, s.clone(), "second", "h2", true)
+                .unwrap(),
+            None
+        );
+        s.traffic.base_batch = Some("first".into());
+        assert_eq!(
+            db.ingest_snapshot(&id, s, "second", "h2", true).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            db.guest_detail(&id, &gid).unwrap().unwrap()["traffic"]["connection_total"],
+            18
+        );
+    }
+
+    #[test]
+    fn repeated_hits_in_one_period_do_not_create_persistent_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("windows.db")).unwrap();
+        db.migrate().unwrap();
+        let mut s = snap("host", "cfg");
+        let mut row = virtmirror_common::GuestTraffic::default();
+        row.guest_id = s.guests[0].id.clone();
+        row.usage.cpu_percent = Some(250.0);
+        s.traffic.guests.push(row);
+        let conn = db.conn.lock().unwrap();
+        let mut findings = Vec::new();
+        for _ in 0..2 {
+            crate::ops::observe(&conn, "a", &s, &mut findings, false).unwrap();
+        }
+        assert!(findings.is_empty());
+        s.collected_at += Duration::minutes(5);
+        crate::ops::observe(&conn, "a", &s, &mut findings, false).unwrap();
+        assert_eq!(findings[0].rule_key, "window.cpu");
     }
 }

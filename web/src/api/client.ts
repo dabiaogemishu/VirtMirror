@@ -13,6 +13,13 @@ export async function api<T = unknown>(
   path: string,
   opts: RequestInit = {}
 ): Promise<T> {
+  if (path === "/api/ai/review" && typeof opts.body === "string") {
+    const preview=await api<any>("/api/ai/preview",opts);
+    if (!window.confirm("即将发送以下规则摘要给已配置的模型，确认继续？\n"+JSON.stringify(preview.evidence,null,2))) {
+      throw new Error("已取消发送");
+    }
+    opts={...opts,body:JSON.stringify({...JSON.parse(opts.body),digest:preview.digest})};
+  }
   const headers = new Headers(opts.headers || {});
   if (!headers.has("content-type") && opts.body) {
     headers.set("content-type", "application/json");

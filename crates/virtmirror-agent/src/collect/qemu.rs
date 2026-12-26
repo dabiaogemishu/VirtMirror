@@ -9,7 +9,10 @@ use virtmirror_common::{
 
 /// Collect QEMU processes that are NOT already represented via libvirt.
 /// When fixtures are provided, read fixtures/qemu/processes.txt (one cmdline per line).
-pub fn collect_standalone(fixtures: Option<&Path>) -> Result<Vec<GuestRecord>> {
+pub fn collect_standalone(
+    fixtures: Option<&Path>,
+    managed: &std::collections::BTreeSet<u32>,
+) -> Result<Vec<GuestRecord>> {
     let cmdlines: Vec<String> = if let Some(fx) = fixtures {
         let p = fx.join("qemu/processes.txt");
         if !p.exists() {
@@ -21,7 +24,7 @@ pub fn collect_standalone(fixtures: Option<&Path>) -> Result<Vec<GuestRecord>> {
             .map(|s| s.to_string())
             .collect()
     } else {
-        read_qemu_cmdlines()?
+        read_qemu_cmdlines(managed)?
     };
 
     let mut guests = Vec::new();
@@ -35,7 +38,7 @@ pub fn collect_standalone(fixtures: Option<&Path>) -> Result<Vec<GuestRecord>> {
     Ok(guests)
 }
 
-fn read_qemu_cmdlines() -> Result<Vec<String>> {
+fn read_qemu_cmdlines(managed: &std::collections::BTreeSet<u32>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let proc = std::fs::read_dir("/proc")?;
     for ent in proc.flatten() {
@@ -43,6 +46,16 @@ fn read_qemu_cmdlines() -> Result<Vec<String>> {
         let name = name.to_string_lossy();
         if !name.chars().all(|c| c.is_ascii_digit()) {
             continue;
+        }
+        if name.parse::<u32>().is_ok_and(|pid| managed.contains(&pid)) {
+            continue;
+        }
+        // Avoid reading the argument vector of every unrelated process.
+        if let Ok(exe) = std::fs::read_link(ent.path().join("exe")) {
+            let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !name.starts_with("qemu") && !name.contains("softmmu") {
+                continue;
+            }
         }
         let cmdline_path = ent.path().join("cmdline");
         let Ok(raw) = std::fs::read(&cmdline_path) else {
@@ -69,7 +82,10 @@ fn read_qemu_cmdlines() -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn parse_cmdline(cmd: &str, idx: usize) -> GuestRecord {
+pub(super) fn parse_cmdline(cmd: &str, idx: usize) -> GuestRecord {
+    let uuid = extract_arg(cmd, "-uuid")
+        .and_then(|value| uuid::Uuid::parse_str(&value).ok())
+        .filter(|u| !u.is_nil());
     let name = extract_arg(cmd, "-name")
         .map(|s| s.split(',').next().unwrap_or(&s).to_string())
         .unwrap_or_else(|| format!("qemu-{idx}"));
@@ -121,7 +137,9 @@ fn parse_cmdline(cmd: &str, idx: usize) -> GuestRecord {
         hash_json(&serde_json::json!({ "cmdline_sha": sha256_hex(cmd.as_bytes()) }));
 
     GuestRecord {
-        id: format!("qemu:{name}"),
+        id: uuid
+            .map(|u| format!("qemu:uuid:{u}"))
+            .unwrap_or_else(|| format!("qemu:{name}")),
         name,
         project: None,
         kind: GuestKind::QemuStandalone,

@@ -5,6 +5,7 @@ import { api, setToken } from "../api/client";
 export default function Login() {
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
+  const [otp,setOtp] = useState("");
   const [err, setErr] = useState("");
   const nav = useNavigate();
   async function submit(e: React.FormEvent) {
@@ -13,7 +14,7 @@ export default function Login() {
     try {
       const res = await api<{ token: string }>("/api/auth/login", {
         method: "POST",
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username, password, otp }),
       });
       setToken(res.token);
       nav("/");
@@ -29,6 +30,7 @@ export default function Login() {
         <form onSubmit={submit}>
           <div className="form-row"><label>用户名</label><input value={username} onChange={e => setUsername(e.target.value)} /></div>
           <div className="form-row"><label>密码</label><input type="password" value={password} onChange={e => setPassword(e.target.value)} /></div>
+          <div className="form-row"><label>动态码（已启用时填写）</label><input autoComplete="one-time-code" inputMode="numeric" maxLength={6} value={otp} onChange={e=>setOtp(e.target.value)} /></div>
           {err && <div className="err">{err}</div>}
           <button type="submit">登录</button>
         </form>

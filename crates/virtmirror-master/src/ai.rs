@@ -70,6 +70,7 @@ pub struct AiReviewResult {
 
 #[derive(Debug, Deserialize)]
 pub struct AiReviewRequest {
+    pub digest: Option<String>,
     /// guest | agent | findings
     pub scope: String,
     pub agent_id: Option<String>,
@@ -393,114 +394,52 @@ impl Db {
         finding_ids: Option<&[i64]>,
     ) -> Result<serde_json::Value> {
         let conn = self.conn.lock().unwrap();
-        match scope {
-            "guest" => {
-                let (aid, gid) = (
-                    agent_id.ok_or_else(|| anyhow!("需要 agent_id"))?,
-                    guest_id.ok_or_else(|| anyhow!("需要 guest_id"))?,
-                );
-                let record: String = conn.query_row(
-                    "SELECT record_json FROM guests WHERE agent_id=?1 AND guest_id=?2",
-                    params![aid, gid],
-                    |r| r.get(0),
-                )?;
-                let findings: Vec<serde_json::Value> = {
-                    let mut stmt = conn.prepare(
-                        "SELECT rule_key, severity, title, detail, expected, actual FROM findings
-                         WHERE agent_id=?1 AND guest_id=?2 AND resolved_at IS NULL LIMIT 50",
-                    )?;
-                    let rows = stmt.query_map(params![aid, gid], |r| {
-                        Ok(serde_json::json!({
-                            "rule_key": r.get::<_, String>(0)?,
-                            "severity": r.get::<_, String>(1)?,
-                            "title": r.get::<_, String>(2)?,
-                            "detail": r.get::<_, String>(3)?,
-                            "expected": r.get::<_, Option<String>>(4)?,
-                            "actual": r.get::<_, Option<String>>(5)?,
-                        }))
-                    })?;
-                    rows.filter_map(|r| r.ok()).collect()
-                };
-                let changes: Vec<serde_json::Value> = {
-                    let mut stmt = conn.prepare(
-                        "SELECT kind, summary, detected_at FROM changes WHERE agent_id=?1 AND guest_id=?2 ORDER BY id DESC LIMIT 20",
-                    )?;
-                    let rows = stmt.query_map(params![aid, gid], |r| {
-                        Ok(serde_json::json!({
-                            "kind": r.get::<_, String>(0)?,
-                            "summary": r.get::<_, String>(1)?,
-                            "detected_at": r.get::<_, String>(2)?,
-                        }))
-                    })?;
-                    rows.filter_map(|r| r.ok()).collect()
-                };
-                Ok(serde_json::json!({
-                    "scope": "guest",
-                    "guest": serde_json::from_str::<serde_json::Value>(&record).unwrap_or(serde_json::Value::Null),
-                    "rule_findings": findings,
-                    "changes": changes,
-                }))
-            }
-            "agent" => {
-                let aid = agent_id.ok_or_else(|| anyhow!("需要 agent_id"))?;
-                let snap: Option<String> = conn
-                    .query_row(
-                        "SELECT last_snapshot_json FROM agents WHERE id=?1",
-                        params![aid],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let findings = {
-                    let mut stmt = conn.prepare(
-                        "SELECT rule_key, severity, title, guest_name, detail FROM findings
-                         WHERE agent_id=?1 AND resolved_at IS NULL LIMIT 80",
-                    )?;
-                    let rows = stmt.query_map(params![aid], |r| {
-                        Ok(serde_json::json!({
-                            "rule_key": r.get::<_, String>(0)?,
-                            "severity": r.get::<_, String>(1)?,
-                            "title": r.get::<_, String>(2)?,
-                            "guest_name": r.get::<_, Option<String>>(3)?,
-                            "detail": r.get::<_, String>(4)?,
-                        }))
-                    })?;
-                    rows.filter_map(|r| r.ok()).collect::<Vec<_>>()
-                };
-                Ok(serde_json::json!({
-                    "scope": "agent",
-                    "agent_id": aid,
-                    "snapshot": snap.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
-                    "rule_findings": findings,
-                }))
-            }
-            "findings" => {
-                let ids = finding_ids.ok_or_else(|| anyhow!("需要 finding_ids"))?;
-                let mut items = Vec::new();
-                for id in ids {
-                    let row = conn.query_row(
-                        "SELECT id, agent_id, guest_id, guest_name, rule_key, severity, title, detail, expected, actual FROM findings WHERE id=?1",
-                        params![id],
-                        |r| {
-                            Ok(serde_json::json!({
-                                "id": r.get::<_, i64>(0)?,
-                                "agent_id": r.get::<_, String>(1)?,
-                                "guest_id": r.get::<_, Option<String>>(2)?,
-                                "guest_name": r.get::<_, Option<String>>(3)?,
-                                "rule_key": r.get::<_, String>(4)?,
-                                "severity": r.get::<_, String>(5)?,
-                                "title": r.get::<_, String>(6)?,
-                                "detail": r.get::<_, String>(7)?,
-                                "expected": r.get::<_, Option<String>>(8)?,
-                                "actual": r.get::<_, Option<String>>(9)?,
-                            }))
-                        },
-                    )?;
-                    items.push(row);
+        let mut items = Vec::new();
+        {
+            let mut collect = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<()> {
+                let mut stmt = conn.prepare(sql)?;
+                let rows=stmt.query_map(args,|r|Ok(serde_json::json!({
+                    "rule":r.get::<_,String>(0)?,"severity":r.get::<_,String>(1)?,
+                    "title":r.get::<_,String>(2)?,"samples":r.get::<_,i64>(3)?,
+                    "gap":r.get::<_,bool>(4)?,"review":r.get::<_,Option<String>>(5)?,
+                    "numeric_value":r.get::<_,Option<String>>(6)?.and_then(|s|s.parse::<u64>().ok())
+                })))?;
+                for v in rows {
+                    items.push(v?);
                 }
-                Ok(serde_json::json!({ "scope": "findings", "findings": items }))
+                Ok(())
+            };
+            let base="SELECT rule_key,severity,title,sample_hits,coverage_gap,review_status,actual FROM findings";
+            match scope {
+                "guest" | "agent" => {
+                    let id = agent_id.ok_or_else(|| anyhow!("缺少宿主机"))?;
+                    let target = if scope == "guest" {
+                        Some(guest_id.ok_or_else(|| anyhow!("缺少实例"))?)
+                    } else {
+                        None
+                    };
+                    collect(
+                        &format!(
+                            "{base} WHERE agent_id=?1 AND (?2 IS NULL OR guest_id=?2)
+                        AND resolved_at IS NULL ORDER BY id DESC LIMIT 32"
+                        ),
+                        &[&id, &target],
+                    )?;
+                }
+                "findings" => {
+                    let ids = finding_ids.ok_or_else(|| anyhow!("缺少事件"))?;
+                    anyhow::ensure!(ids.len() <= 32, "单次最多 32 条");
+                    for id in ids {
+                        collect(&format!("{base} WHERE id=?1"), &[id])?;
+                    }
+                }
+                _ => return Err(anyhow!("审查范围无效")),
             }
-            other => Err(anyhow!("不支持的 scope: {other}")),
         }
+        Ok(
+            serde_json::json!({"scope":scope,"findings":items,"limit":32,
+            "note":"仅规则摘要，不包含原始配置、命令行、地址和人工备注。没有命中不代表覆盖完整。"}),
+        )
     }
 }
 
@@ -621,6 +560,12 @@ pub async fn run_deep_review(
         req.guest_id.as_deref(),
         req.finding_ids.as_deref(),
     )?;
+    if let Some(digest) = req.digest.as_ref() {
+        anyhow::ensure!(
+            *digest == virtmirror_common::sha256_hex(evidence.to_string().as_bytes()),
+            "证据已变化，请重新预览"
+        );
+    }
     let target = match req.scope.as_str() {
         "guest" => format!(
             "{}:{}",

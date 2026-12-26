@@ -174,3 +174,84 @@ impl AuthError {
 pub fn hash_secret(secret: &str) -> String {
     sha256_hex(secret.as_bytes())
 }
+
+/// Optional six-digit authenticator code. A configured invalid secret fails closed.
+pub fn second_factor(db: &crate::db::Db, user: &str, code: &str, viewer: bool) -> bool {
+    let key = if viewer {
+        "VM_VIEWER_TOTP"
+    } else {
+        "VM_ADMIN_TOTP"
+    };
+    let Ok(secret) = std::env::var(key) else {
+        return true;
+    };
+    if secret.is_empty() {
+        return true;
+    }
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0usize;
+    for b in secret
+        .trim()
+        .trim_end_matches('=')
+        .bytes()
+        .map(|b| b.to_ascii_uppercase())
+    {
+        let n = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'2'..=b'7' => 26 + b - b'2',
+            _ => return false,
+        };
+        acc = (acc << 5) | u32::from(n);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((acc >> bits) as u8);
+        }
+    }
+    if bytes.len() < 16 || bits >= 5 || acc & ((1 << bits) - 1) != 0 {
+        return false;
+    }
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &bytes);
+    let step = Utc::now().timestamp() / 30;
+    for n in [step, step - 1, step + 1] {
+        let tag = ring::hmac::sign(&key, &n.to_be_bytes());
+        let v = tag.as_ref();
+        let pos = (v[19] & 15) as usize;
+        let value = u32::from_be_bytes([v[pos], v[pos + 1], v[pos + 2], v[pos + 3]]) & 0x7fffffff;
+        if format!("{:06}", value % 1000000) == code {
+            let c = db.conn.lock().unwrap();
+            return c
+                .execute(
+                    "INSERT INTO vm_otp VALUES(?1,?2) ON CONFLICT(actor)
+                DO UPDATE SET step=excluded.step WHERE step<excluded.step",
+                    rusqlite::params![user, n],
+                )
+                .ok()
+                == Some(1);
+        }
+    }
+    false
+}
+pub const VIEWER: &str = "virtmirror:readonly";
+pub fn viewer_enabled() -> bool {
+    std::env::var("VM_VIEWER_HASH").is_ok_and(|s| s.starts_with("$argon2"))
+}
+pub fn viewer_password(pass: &str) -> bool {
+    use argon2::{
+        password_hash::{PasswordHash, PasswordVerifier},
+        Argon2,
+    };
+    let Ok(hash) = std::env::var("VM_VIEWER_HASH") else {
+        return false;
+    };
+    let Ok(parsed) = PasswordHash::new(&hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(pass.as_bytes(), &parsed)
+        .is_ok()
+}

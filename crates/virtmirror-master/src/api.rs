@@ -27,6 +27,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/auth/login", post(login))
         .route("/api/dashboard", get(dashboard))
+        .route("/api/operations", get(operations).post(update_operations))
         .route("/api/agents", get(list_agents))
         .route("/api/agents/{id}", get(agent_detail))
         .route("/api/agents/{id}/revoke", post(revoke_agent))
@@ -55,8 +56,13 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/ai/test", post(test_ai))
         .route("/api/ai/review", post(run_ai_review))
+        .route("/api/ai/preview", post(ai_preview))
         .route("/api/ai/reviews", get(list_ai_reviews))
         .route("/api/ai/status", get(ai_status))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            permissions,
+        ))
         .with_state(state.clone());
 
     let static_dir = state.cfg.static_dir.clone();
@@ -78,18 +84,72 @@ async fn health() -> Json<serde_json::Value> {
 struct LoginReq {
     username: String,
     password: String,
+    #[serde(default)]
+    otp: String,
+}
+
+async fn permissions(
+    State(st): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let user = bearer_user(req.headers(), &st.cfg.jwt_secret).ok();
+    let path = req.uri().path().to_string();
+    let write = req.method() != axum::http::Method::GET;
+    if user.as_deref() == Some(auth::VIEWER)
+        && (!auth::viewer_enabled()
+            || write
+            || !(matches!(
+                path.as_str(),
+                "/api/dashboard"
+                    | "/api/agents"
+                    | "/api/guests"
+                    | "/api/findings"
+                    | "/api/changes"
+                    | "/api/rules"
+                    | "/api/traffic"
+            ) || path.starts_with("/api/guests/")
+                || path.starts_with("/api/agents/")))
+    {
+        return (StatusCode::FORBIDDEN, "只读账号无此权限").into_response();
+    }
+    let response = next.run(req).await;
+    if let Some(actor) =
+        user.filter(|_| write && response.status().is_success() && path != "/api/auth/login")
+    {
+        let c = st.db.conn.lock().unwrap();
+        let _ = crate::ops::log(&c, &actor, "管理请求", &path, "成功");
+    }
+    response
 }
 
 async fn login(State(st): State<AppState>, Json(req): Json<LoginReq>) -> Response {
-    match st.db.verify_admin(&req.username, &req.password) {
-        Ok(true) => match auth::issue_jwt(&req.username, &st.cfg.jwt_secret, 24) {
-            Ok(token) => {
-                Json(serde_json::json!({"token": token, "username": req.username})).into_response()
-            }
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        },
-        Ok(false) => (StatusCode::UNAUTHORIZED, "用户名或密码错误").into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let Ok(_permit) = LIMIT.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let viewer = req.username == auth::VIEWER;
+    let db = st.db.clone();
+    let user = req.username.clone();
+    let accepted = tokio::task::spawn_blocking(move || {
+        let ok = if viewer {
+            auth::viewer_password(&req.password)
+        } else {
+            db.verify_admin(&req.username, &req.password)
+                .unwrap_or(false)
+        };
+        ok && auth::second_factor(&db, &req.username, &req.otp, viewer)
+    })
+    .await
+    .unwrap_or(false);
+    if !accepted {
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        return (StatusCode::UNAUTHORIZED, "用户名、密码或动态码错误").into_response();
+    }
+    let _ = crate::ops::log(&st.db.conn.lock().unwrap(), &user, "登录", "控制台", "成功");
+    match auth::issue_jwt(&user, &st.cfg.jwt_secret, if viewer { 4 } else { 24 }) {
+        Ok(token) => Json(serde_json::json!({"token":token,"username":user})).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -135,6 +195,10 @@ async fn revoke_agent(
 #[derive(Deserialize)]
 struct GuestsQuery {
     agent_id: Option<String>,
+    q: Option<String>,
+    kind: Option<String>,
+    offset: Option<u32>,
+    limit: Option<u32>,
 }
 
 async fn list_guests(
@@ -145,7 +209,13 @@ async fn list_guests(
     if let Err(r) = require_admin(&st, &headers).await {
         return r;
     }
-    match st.db.list_guests(q.agent_id.as_deref()) {
+    match st.db.guest_page(
+        q.agent_id.as_deref(),
+        q.q.as_deref().unwrap_or(""),
+        q.kind.as_deref().unwrap_or(""),
+        q.offset.unwrap_or(0),
+        i64::from(q.limit.unwrap_or(50).clamp(1, 101)),
+    ) {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -207,21 +277,51 @@ async fn guest_detail(
         return r;
     }
     match st.db.guest_detail(&agent_id, &guest_id) {
-        Ok(Some(v)) => Json(v).into_response(),
+        Ok(Some(mut v)) => {
+            let dir = st.cfg.data_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::geo::enrich(&dir, &mut v);
+                v
+            })
+            .await
+            {
+                Ok(record) => Json(record).into_response(),
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
         Ok(None) => (StatusCode::NOT_FOUND, "实例不存在").into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
+#[derive(Deserialize)]
+struct TrafficQuery {
+    agent_id: Option<String>,
+    q: Option<String>,
+    ip: Option<std::net::IpAddr>,
+    offset: Option<u32>,
+    limit: Option<u32>,
+}
+
 async fn list_traffic(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<GuestsQuery>,
+    Query(q): Query<TrafficQuery>,
 ) -> Response {
     if let Err(r) = require_admin(&st, &headers).await {
         return r;
     }
-    match st.db.list_traffic(q.agent_id.as_deref()) {
+    let search = q.q.as_deref().unwrap_or("").trim();
+    if search.len() > 256 {
+        return (StatusCode::BAD_REQUEST, "搜索内容过长").into_response();
+    }
+    match st.db.list_traffic(
+        q.agent_id.as_deref(),
+        search,
+        q.ip.map(|ip| ip.to_string()),
+        q.limit.unwrap_or(50).clamp(1, 101),
+        q.offset.unwrap_or(0),
+    ) {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -249,7 +349,14 @@ async fn review_finding(
     if let Err(r) = require_admin(&st, &headers).await {
         return r;
     }
-    match st.db.review_finding(id, &req.status, req.note.as_deref()) {
+    if req.note.as_deref().is_some_and(|v| v.len() > 2048) {
+        return (StatusCode::BAD_REQUEST, "备注过长").into_response();
+    }
+    let actor = bearer_user(&headers, &st.cfg.jwt_secret).unwrap_or_default();
+    match st
+        .db
+        .review_finding(id, &req.status, req.note.as_deref(), &actor)
+    {
         Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
@@ -371,6 +478,13 @@ async fn ingest(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
 
     let body_hash = sha256_hex(&body);
 
+    let (collect, heartbeat, refresh, focus) = crate::ops::cadence(
+        &st.db,
+        &agent_id,
+        st.cfg.collect_interval_secs,
+        st.cfg.heartbeat_interval_secs,
+    );
+    let compact = matches!(&report, AgentReport::TrafficSnapshot { .. });
     match report {
         AgentReport::Heartbeat {
             agent_id: aid,
@@ -391,14 +505,22 @@ async fn ingest(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
             Json(IngestResponse {
                 ok: true,
                 persisted: false,
-                collect_interval_secs: st.cfg.collect_interval_secs,
-                heartbeat_interval_secs: st.cfg.heartbeat_interval_secs,
-                force_full_next: false,
+                collect_interval_secs: collect,
+                heartbeat_interval_secs: heartbeat,
+                force_full_next: refresh,
+                supports_traffic_snapshot: true,
+                supports_guest_delta: true,
+                focus_guest: focus.clone(),
                 message: None,
             })
             .into_response()
         }
-        AgentReport::FullSnapshot {
+        AgentReport::TrafficSnapshot {
+            agent_id: aid,
+            snapshot,
+            batch_id,
+        }
+        | AgentReport::FullSnapshot {
             agent_id: aid,
             snapshot,
             batch_id,
@@ -411,9 +533,12 @@ async fn ingest(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
                     return Json(IngestResponse {
                         ok: true,
                         persisted: false,
-                        collect_interval_secs: st.cfg.collect_interval_secs,
-                        heartbeat_interval_secs: st.cfg.heartbeat_interval_secs,
-                        force_full_next: false,
+                        collect_interval_secs: collect,
+                        heartbeat_interval_secs: heartbeat,
+                        force_full_next: refresh,
+                        supports_traffic_snapshot: true,
+                        supports_guest_delta: true,
+                        focus_guest: focus.clone(),
                         message: Some("幂等：批次已存在".into()),
                     })
                     .into_response();
@@ -425,29 +550,33 @@ async fn ingest(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> 
                 }
             }
 
-            let prev = match st.db.previous_guests(&aid) {
-                Ok(p) => p,
-                Err(e) => {
+            if snapshot.collected_at > chrono::Utc::now() + chrono::Duration::seconds(300) {
+                return (StatusCode::BAD_REQUEST, "采集时间超前，请检查宿主机时钟").into_response();
+            }
+            let db = st.db.clone();
+            let has_focus = snapshot.traffic.focus.is_some();
+            let persisted = match tokio::task::spawn_blocking(move || {
+                db.ingest_snapshot(&aid, snapshot, &batch_id, &body_hash, compact)
+            })
+            .await
+            {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
                     return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
                 }
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             };
-            let (findings, changes) = review::review_snapshot(&prev, &snapshot);
-            if let Err(e) = st.db.apply_snapshot(&aid, &snapshot, &findings, &changes) {
-                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-            }
-            if let Err(e) = st.db.compact_history(st.cfg.retention_days) {
-                tracing::warn!("清理过期历史失败: {e:#}");
-            }
-            if let Err(e) = st.db.mark_batch(&batch_id, &aid, &body_hash) {
-                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-            }
-            st.db.release_memory();
             Json(IngestResponse {
                 ok: true,
-                persisted: true,
-                collect_interval_secs: st.cfg.collect_interval_secs,
-                heartbeat_interval_secs: st.cfg.heartbeat_interval_secs,
-                force_full_next: false,
+                persisted: persisted == Some(true),
+                collect_interval_secs: collect,
+                heartbeat_interval_secs: heartbeat,
+                force_full_next: persisted.is_none()
+                    || (compact && refresh)
+                    || (!has_focus && focus.is_some()),
+                supports_traffic_snapshot: true,
+                supports_guest_delta: true,
+                focus_guest: if compact || !has_focus { focus } else { None },
                 message: None,
             })
             .into_response()
@@ -549,7 +678,11 @@ case "$ARCH" in
 esac
 BIN_DIR=/usr/local/bin
 DATA_DIR=/var/lib/virtmirror-agent
-mkdir -p "$DATA_DIR" /tmp/virtmirror-install
+umask 077
+mkdir -p "$DATA_DIR"
+command -v timeout >/dev/null || {{ echo "需安装 coreutils timeout"; exit 1; }}
+WORK=$(mktemp -d)
+trap 'rm -f "$WORK/manifest.json" "$WORK/virtmirror-agent"; rmdir "$WORK"' EXIT
 # Ubuntu 24.04 默认没有 /proc/net/nf_conntrack，且通常未装 conntrack 用户态工具。
 # 仅在安装阶段补齐只读采集依赖，运行期不再安装软件包。
 if [[ ! -r /proc/net/nf_conntrack && ! -r /proc/net/ip_conntrack ]] || ! command -v conntrack >/dev/null 2>&1; then
@@ -562,7 +695,7 @@ fi
 if [[ ! -r /proc/net/nf_conntrack ]]; then
   modprobe nf_conntrack 2>/dev/null || true
 fi
-cd /tmp/virtmirror-install
+cd "$WORK"
 echo "获取 Agent 清单…"
 curl -fsSL "$MASTER/api/agent/manifest.json" -o manifest.json
 NAME=$(python3 -c "import json;d=json.load(open('manifest.json'));a=d.get('agents',{{}}).get('$ARCH') or {{}}; print(a.get('name',''))" 2>/dev/null || true)
@@ -805,5 +938,56 @@ async fn spa_fallback(State(st): State<AppState>) -> Response {
                 .to_string(),
         )
         .into_response(),
+    }
+}
+
+async fn operations(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<crate::ops::Query>,
+) -> Response {
+    let actor = match require_admin(&st, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match crate::ops::query(&st.db, &actor, q, &st.cfg.data_dir) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+async fn update_operations(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::ops::Change>,
+) -> Response {
+    let actor = match require_admin(&st, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match crate::ops::change(&st.db, &actor, req) {
+        Ok(()) => Json(serde_json::json!({"ok":true})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn ai_preview(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::ai::AiReviewRequest>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers).await {
+        return r;
+    }
+    match st.db.build_ai_evidence(
+        &req.scope,
+        req.agent_id.as_deref(),
+        req.guest_id.as_deref(),
+        req.finding_ids.as_deref(),
+    ) {
+        Ok(v) => {
+            Json(serde_json::json!({"evidence":v,"digest":sha256_hex(v.to_string().as_bytes())}))
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }

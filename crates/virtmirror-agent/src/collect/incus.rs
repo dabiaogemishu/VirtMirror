@@ -3,7 +3,6 @@ use chrono::Utc;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 use virtmirror_common::{
     hash_json, Capability, DevicePassthrough, DiskInfo, GuestKind, GuestRecord, GuestStatus,
     HostMount, NicInfo, ProxyDevice, ResourceSpec, SnapshotInfo,
@@ -14,7 +13,7 @@ pub fn collect(fixtures: Option<&Path>) -> Result<Vec<GuestRecord>> {
         let p = fx.join("incus/list.json");
         std::fs::read_to_string(&p).with_context(|| format!("读取夹具 {}", p.display()))?
     } else {
-        let out = Command::new("incus")
+        let out = super::helper("incus")
             .args(["list", "--all-projects", "--format", "json"])
             .output()
             .context("执行 incus list")?;
@@ -28,10 +27,20 @@ pub fn collect(fixtures: Option<&Path>) -> Result<Vec<GuestRecord>> {
     let mut guests = Vec::new();
 
     // Preload networks for NAT detection
-    let networks = load_networks(fixtures);
+    let mut networks = BTreeMap::new();
+    for item in &instances {
+        let project = item["project"].as_str().unwrap_or("default");
+        if networks.len() < 12 && !networks.contains_key(project) {
+            networks.insert(project.to_owned(), load_networks(fixtures, project));
+        }
+    }
+    let empty = BTreeMap::new();
 
     for inst in instances {
-        match parse_instance(&inst, &networks, fixtures) {
+        let net = networks
+            .get(inst["project"].as_str().unwrap_or("default"))
+            .unwrap_or(&empty);
+        match parse_instance(&inst, net, fixtures) {
             Ok(g) => guests.push(g),
             Err(e) => {
                 let name = inst
@@ -75,13 +84,38 @@ pub fn collect(fixtures: Option<&Path>) -> Result<Vec<GuestRecord>> {
     Ok(guests)
 }
 
-fn load_networks(fixtures: Option<&Path>) -> BTreeMap<String, String> {
+type Networks = BTreeMap<String, (String, bool)>;
+fn load_networks(fixtures: Option<&Path>, project: &str) -> Networks {
+    use std::{
+        sync::{Mutex, OnceLock},
+        time::{Duration, Instant},
+    };
+    static CACHE: OnceLock<Mutex<BTreeMap<String, (Instant, Networks)>>> = OnceLock::new();
+    if fixtures.is_some() {
+        return query_networks(fixtures, project);
+    }
+    let cache = CACHE.get_or_init(Default::default);
+    {
+        let mut map = cache.lock().unwrap();
+        map.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(600));
+        if let Some((_, nets)) = map.get(project) {
+            return nets.clone();
+        }
+    }
+    let nets = query_networks(None, project);
+    let mut map = cache.lock().unwrap();
+    if map.len() < 12 {
+        map.insert(project.to_owned(), (Instant::now(), nets.clone()));
+    }
+    nets
+}
+fn query_networks(fixtures: Option<&Path>, project: &str) -> Networks {
     let mut map = BTreeMap::new();
     let raw = if let Some(fx) = fixtures {
         std::fs::read_to_string(fx.join("incus/networks.json")).ok()
     } else {
-        Command::new("incus")
-            .args(["network", "list", "--format", "json"])
+        super::helper("incus")
+            .args(["network", "list", "--format", "json", "--project", project])
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -94,7 +128,11 @@ fn load_networks(fixtures: Option<&Path>) -> BTreeMap<String, String> {
                     n.get("name").and_then(|v| v.as_str()),
                     n.get("type").and_then(|v| v.as_str()),
                 ) {
-                    map.insert(name.to_string(), ntype.to_string());
+                    let nat = ["ipv4.nat", "ipv6.nat"].iter().any(|k| {
+                        let v = &n["config"][*k];
+                        v.as_bool() == Some(true) || matches!(v.as_str(), Some("true" | "1"))
+                    });
+                    map.insert(name.to_string(), (ntype.to_string(), nat));
                 }
             }
         }
@@ -104,7 +142,7 @@ fn load_networks(fixtures: Option<&Path>) -> BTreeMap<String, String> {
 
 fn parse_instance(
     inst: &Value,
-    networks: &BTreeMap<String, String>,
+    networks: &BTreeMap<String, (String, bool)>,
     _fixtures: Option<&Path>,
 ) -> Result<GuestRecord> {
     let name = inst
@@ -134,7 +172,8 @@ fn parse_instance(
     };
 
     let config = inst
-        .get("config")
+        .get("expanded_config")
+        .or_else(|| inst.get("config"))
         .cloned()
         .unwrap_or(Value::Object(Default::default()));
     let devices = inst
@@ -162,6 +201,16 @@ fn parse_instance(
     let mut mounts = Vec::new();
     let mut passthrough = Vec::new();
     let mut proxies = Vec::new();
+    let mut usage = virtmirror_common::ResourceUsage {
+        init_pid: inst
+            .pointer("/state/pid")
+            .and_then(Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 1),
+        cpu_ns: inst.pointer("/state/cpu/usage").and_then(Value::as_u64),
+        memory_bytes: inst.pointer("/state/memory/usage").and_then(Value::as_u64),
+        ..Default::default()
+    };
     let mut is_nat = false;
 
     if let Some(obj) = devices.as_object() {
@@ -177,41 +226,10 @@ fn parse_instance(
                         .get("network")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
-                    let network_type = network
-                        .as_ref()
-                        .and_then(|n| networks.get(n).cloned())
-                        .or_else(|| {
-                            // bridged to a managed network typed "ovn"/"bridge"; NAT often nictype=ipvlan/routed or network type=bridge with nat=true
-                            None
-                        });
-                    // NAT determination: nictype == "nat" is rare; Incus typically uses a managed bridge network with ipv4.nat=true
-                    // or nictype=routed. We mark NAT when:
-                    // - nictype is "ipvlan" with mode=l2 (not typically NAT)
-                    // - attached network's type is looked up and config suggests NAT
-                    // - nictype is absent but network exists and networks map says we'll check fixtures "nat" marker
-                    // Practical heuristic for VirtMirror:
-                    //   network_type == "bridge" AND (nictype is None or nictype=="bridged") → check network name contains "nat" OR networks value "nat"
-                    //   OR nictype == "nat"
-                    //   OR network_type == "nat"
-                    let nt = network_type.clone().unwrap_or_default();
-                    let nty = nictype.clone().unwrap_or_default();
-                    if nty == "nat"
-                        || nt == "nat"
-                        || network.as_deref() == Some("incusbr0")
-                        || nt == "bridge"
-                            && network
-                                .as_ref()
-                                .map(|n| n.to_lowercase().contains("nat"))
-                                .unwrap_or(false)
-                    {
-                        is_nat = true;
-                    }
-                    // Also: if network type from list is "bridge" and name is default incusbr0, treat as NAT (Incus default)
-                    if network.as_deref() == Some("incusbr0") || nt == "bridge" && nty == "bridged"
-                    {
-                        // Default Incus bridge is NAT'd unless user changed it; mark as NAT for VM classification
-                        is_nat = true;
-                    }
+                    let managed = network.as_ref().and_then(|n| networks.get(n));
+                    let network_type = managed.map(|(kind, _)| kind.clone());
+                    is_nat |= nictype.as_deref() == Some("nat")
+                        || managed.is_some_and(|(kind, nat)| *nat || kind == "nat");
 
                     let mut ipv4 = Vec::new();
                     let mut ipv6 = Vec::new();
@@ -231,6 +249,14 @@ fn parse_instance(
                                 }
                             }
                             if let Some(counters) = iface.get("counters") {
+                                for (idx, key) in
+                                    ["packets_received", "packets_sent"].iter().enumerate()
+                                {
+                                    if let Some(n) = counters[*key].as_u64() {
+                                        usage.packets[idx] =
+                                            Some(usage.packets[idx].unwrap_or(0).saturating_add(n));
+                                    }
+                                }
                                 if let Some(v) =
                                     counters.get("bytes_received").and_then(|x| x.as_u64())
                                 {
@@ -252,7 +278,18 @@ fn parse_instance(
                         network_type,
                         ipv4,
                         ipv6,
-                        mac: dev.get("hwaddr").and_then(|v| v.as_str()).map(|s| s.into()),
+                        mac: dev
+                            .get("hwaddr")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                config
+                                    .get(format!("volatile.{dev_name}.hwaddr"))
+                                    .and_then(Value::as_str)
+                            })
+                            .or_else(|| {
+                                inst["state"]["network"][dev_name.as_str()]["hwaddr"].as_str()
+                            })
+                            .map(str::to_owned),
                     });
                 }
                 "disk" => {
@@ -390,7 +427,7 @@ fn parse_instance(
             memory_bytes,
             disk_bytes: None,
         },
-        usage: Default::default(),
+        usage,
         nics,
         disks,
         mounts,
