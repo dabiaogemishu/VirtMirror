@@ -260,10 +260,10 @@ pub struct HostSnapshot {
 /// Host-level traffic collection result. Never fabricated when observation is impossible.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TrafficReport {
-    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_batch: Option<String>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    pub focus: Option<(String,String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<(String, String)>,
     pub collected_at: Option<DateTime<Utc>>,
     pub conntrack_available: bool,
     pub conntrack_source: Option<String>,

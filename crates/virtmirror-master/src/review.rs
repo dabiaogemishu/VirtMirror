@@ -911,9 +911,17 @@ fn review_traffic(g: &GuestRecord, t: &GuestTraffic) -> Vec<Finding> {
         ));
     }
 
-    if t.syn_in>=30 && t.syn_in.saturating_mul(2)>=t.connection_total.max(1) {
-        out.push(finding(g,"traffic.inbound_syn","traffic",Severity::Medium,"入站 SYN 集中",
-            "外部连接集中到本实例，可能受到扫描或突发访问，不作为主动攻击证据。",None,Some(t.syn_in.to_string())));
+    if t.syn_in >= 30 && t.syn_in.saturating_mul(2) >= t.connection_total.max(1) {
+        out.push(finding(
+            g,
+            "traffic.inbound_syn",
+            "traffic",
+            Severity::Medium,
+            "入站 SYN 集中",
+            "外部连接集中到本实例，可能受到扫描或突发访问，不作为主动攻击证据。",
+            None,
+            Some(t.syn_in.to_string()),
+        ));
     }
     if t.syn_out >= 30 && t.syn_out.saturating_mul(2) >= t.connection_total.max(1) {
         out.push(finding(
@@ -1157,7 +1165,10 @@ fn review_process(
             "mining",
             Severity::High,
             "命令行含 stratum 矿池地址",
-            format!("{scope}进程 {} 命中 Stratum 协议特征，未展示原始参数。", p.name),
+            format!(
+                "{scope}进程 {} 命中 Stratum 协议特征，未展示原始参数。",
+                p.name
+            ),
         );
     }
     if p.flags.iter().any(|f| f == "deleted_exe")

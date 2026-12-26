@@ -37,7 +37,9 @@ pub fn collect(fixtures: Option<&Path>) -> Result<Vec<GuestRecord>> {
     let empty = BTreeMap::new();
 
     for inst in instances {
-        let net = networks.get(inst["project"].as_str().unwrap_or("default")).unwrap_or(&empty);
+        let net = networks
+            .get(inst["project"].as_str().unwrap_or("default"))
+            .unwrap_or(&empty);
         match parse_instance(&inst, net, fixtures) {
             Ok(g) => guests.push(g),
             Err(e) => {
@@ -82,20 +84,29 @@ pub fn collect(fixtures: Option<&Path>) -> Result<Vec<GuestRecord>> {
     Ok(guests)
 }
 
-type Networks = BTreeMap<String,(String,bool)>;
+type Networks = BTreeMap<String, (String, bool)>;
 fn load_networks(fixtures: Option<&Path>, project: &str) -> Networks {
-    use std::{sync::{Mutex,OnceLock},time::{Duration,Instant}};
-    static CACHE: OnceLock<Mutex<BTreeMap<String,(Instant,Networks)>>> = OnceLock::new();
-    if fixtures.is_some() {return query_networks(fixtures,project);}
-    let cache=CACHE.get_or_init(Default::default);
-    {
-        let mut map=cache.lock().unwrap();
-        map.retain(|_,(at,_)|at.elapsed()<Duration::from_secs(600));
-        if let Some((_,nets))=map.get(project){return nets.clone();}
+    use std::{
+        sync::{Mutex, OnceLock},
+        time::{Duration, Instant},
+    };
+    static CACHE: OnceLock<Mutex<BTreeMap<String, (Instant, Networks)>>> = OnceLock::new();
+    if fixtures.is_some() {
+        return query_networks(fixtures, project);
     }
-    let nets=query_networks(None,project);
-    let mut map=cache.lock().unwrap();
-    if map.len()<12 {map.insert(project.to_owned(),(Instant::now(),nets.clone()));}
+    let cache = CACHE.get_or_init(Default::default);
+    {
+        let mut map = cache.lock().unwrap();
+        map.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(600));
+        if let Some((_, nets)) = map.get(project) {
+            return nets.clone();
+        }
+    }
+    let nets = query_networks(None, project);
+    let mut map = cache.lock().unwrap();
+    if map.len() < 12 {
+        map.insert(project.to_owned(), (Instant::now(), nets.clone()));
+    }
     nets
 }
 fn query_networks(fixtures: Option<&Path>, project: &str) -> Networks {
@@ -191,7 +202,11 @@ fn parse_instance(
     let mut passthrough = Vec::new();
     let mut proxies = Vec::new();
     let mut usage = virtmirror_common::ResourceUsage {
-        init_pid: inst.pointer("/state/pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok()).filter(|pid|*pid>1),
+        init_pid: inst
+            .pointer("/state/pid")
+            .and_then(Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 1),
         cpu_ns: inst.pointer("/state/cpu/usage").and_then(Value::as_u64),
         memory_bytes: inst.pointer("/state/memory/usage").and_then(Value::as_u64),
         ..Default::default()
@@ -211,8 +226,7 @@ fn parse_instance(
                         .get("network")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
-                    let managed = network.as_ref()
-                        .and_then(|n| networks.get(n));
+                    let managed = network.as_ref().and_then(|n| networks.get(n));
                     let network_type = managed.map(|(kind, _)| kind.clone());
                     is_nat |= nictype.as_deref() == Some("nat")
                         || managed.is_some_and(|(kind, nat)| *nat || kind == "nat");
@@ -235,9 +249,12 @@ fn parse_instance(
                                 }
                             }
                             if let Some(counters) = iface.get("counters") {
-                                for (idx, key) in ["packets_received","packets_sent"].iter().enumerate() {
+                                for (idx, key) in
+                                    ["packets_received", "packets_sent"].iter().enumerate()
+                                {
                                     if let Some(n) = counters[*key].as_u64() {
-                                        usage.packets[idx] = Some(usage.packets[idx].unwrap_or(0).saturating_add(n));
+                                        usage.packets[idx] =
+                                            Some(usage.packets[idx].unwrap_or(0).saturating_add(n));
                                     }
                                 }
                                 if let Some(v) =
@@ -261,9 +278,17 @@ fn parse_instance(
                         network_type,
                         ipv4,
                         ipv6,
-                        mac: dev.get("hwaddr").and_then(Value::as_str)
-                            .or_else(|| config.get(format!("volatile.{dev_name}.hwaddr")).and_then(Value::as_str))
-                            .or_else(|| inst["state"]["network"][dev_name.as_str()]["hwaddr"].as_str())
+                        mac: dev
+                            .get("hwaddr")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                config
+                                    .get(format!("volatile.{dev_name}.hwaddr"))
+                                    .and_then(Value::as_str)
+                            })
+                            .or_else(|| {
+                                inst["state"]["network"][dev_name.as_str()]["hwaddr"].as_str()
+                            })
                             .map(str::to_owned),
                     });
                 }

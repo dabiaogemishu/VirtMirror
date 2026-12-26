@@ -144,7 +144,7 @@ async fn run_loop(
     let mut refresh = next_collect;
     let mut supports_traffic = false;
     let mut supports_delta = false;
-    let mut focus:Option<String>=None;
+    let mut focus: Option<String> = None;
     let mut baseline = String::new();
     let mut hashes = std::collections::BTreeMap::new();
     let mut last_mapping = String::new();
@@ -156,19 +156,28 @@ async fn run_loop(
         let mut full = None;
         if Instant::now() >= next_collect {
             let fixture_dir = fixtures.map(|p| p.to_path_buf());
-            match tokio::task::spawn_blocking(move || collect::collect_host(fixture_dir.as_deref())).await? {
+            match tokio::task::spawn_blocking(move || collect::collect_host(fixture_dir.as_deref()))
+                .await?
+            {
                 Ok(mut snap) => {
-                    if let Some(id)=focus.take() {
-                        let note=collect::processes::focus(&snap.guests,&id);
-                        snap.traffic.focus=Some((id,note));
-                        refresh=Instant::now();
+                    if let Some(id) = focus.take() {
+                        let note = collect::processes::focus(&snap.guests, &id);
+                        snap.traffic.focus = Some((id, note));
+                        refresh = Instant::now();
                     }
                     hostname = snap.hostname.clone();
                     let mapping = virtmirror_common::sha256_hex(&serde_json::to_vec(
-                        &snap.guests.iter().map(|g| (&g.id, &g.nics, g.kind.as_str())).collect::<Vec<_>>()
+                        &snap
+                            .guests
+                            .iter()
+                            .map(|g| (&g.id, &g.nics, g.kind.as_str()))
+                            .collect::<Vec<_>>(),
                     )?);
-                    if mapping != last_mapping || snap.inventory_hash != last_hash || snap.traffic_hash != last_traffic_hash
-                        || Instant::now() >= refresh || Instant::now() >= metrics_due
+                    if mapping != last_mapping
+                        || snap.inventory_hash != last_hash
+                        || snap.traffic_hash != last_traffic_hash
+                        || Instant::now() >= refresh
+                        || Instant::now() >= metrics_due
                     {
                         full = Some((snap, mapping));
                     }
@@ -186,35 +195,64 @@ async fn run_loop(
         let mut next_hashes = std::collections::BTreeMap::new();
         let report = if let Some((mut snapshot, mapping)) = full {
             let batch_id = format!("batch_{}", uuid::Uuid::new_v4().simple());
-            compact = supports_traffic && snapshot.inventory_complete && snapshot.inventory_errors.is_empty()
-                && snapshot.inventory_hash == last_hash && mapping == last_mapping
+            compact = supports_traffic
+                && snapshot.inventory_complete
+                && snapshot.inventory_errors.is_empty()
+                && snapshot.inventory_hash == last_hash
+                && mapping == last_mapping
                 && Instant::now() < refresh;
-            pending = Some((batch_id.clone(), snapshot.inventory_hash.clone(), snapshot.traffic_hash.clone(), mapping));
+            pending = Some((
+                batch_id.clone(),
+                snapshot.inventory_hash.clone(),
+                snapshot.traffic_hash.clone(),
+                mapping,
+            ));
             for g in &snapshot.traffic.guests {
                 // Per-guest hashes exclude timestamps only; identical samples can
                 // be represented by the acknowledged base batch.
                 let mut stable = g.clone();
-                for v in stable.source_ips.iter_mut().chain(stable.dest_ips.iter_mut()) {
-                    v.first_seen=None; v.last_seen=None;
+                for v in stable
+                    .source_ips
+                    .iter_mut()
+                    .chain(stable.dest_ips.iter_mut())
+                {
+                    v.first_seen = None;
+                    v.last_seen = None;
                 }
-                for v in &mut stable.flows {v.first_seen=None;v.last_seen=None;}
-                next_hashes.insert(g.guest_id.clone(),virtmirror_common::sha256_hex(&serde_json::to_vec(&stable)?));
+                for v in &mut stable.flows {
+                    v.first_seen = None;
+                    v.last_seen = None;
+                }
+                next_hashes.insert(
+                    g.guest_id.clone(),
+                    virtmirror_common::sha256_hex(&serde_json::to_vec(&stable)?),
+                );
             }
             if compact {
-                if supports_delta && !baseline.is_empty() && hashes.len()==next_hashes.len()
-                    && hashes.keys().eq(next_hashes.keys()) {
-                    snapshot.traffic.guests.retain(|g|hashes.get(&g.guest_id)!=next_hashes.get(&g.guest_id));
-                    if snapshot.traffic.guests.len()<hashes.len() {
-                        snapshot.traffic.base_batch=Some(baseline.clone());
+                if supports_delta
+                    && !baseline.is_empty()
+                    && hashes.len() == next_hashes.len()
+                    && hashes.keys().eq(next_hashes.keys())
+                {
+                    snapshot
+                        .traffic
+                        .guests
+                        .retain(|g| hashes.get(&g.guest_id) != next_hashes.get(&g.guest_id));
+                    if snapshot.traffic.guests.len() < hashes.len() {
+                        snapshot.traffic.base_batch = Some(baseline.clone());
                     }
                 }
                 snapshot.guests.clear();
                 virtmirror_common::AgentReport::TrafficSnapshot {
-                    agent_id: cfg.agent_id.clone(), snapshot, batch_id,
+                    agent_id: cfg.agent_id.clone(),
+                    snapshot,
+                    batch_id,
                 }
             } else {
                 virtmirror_common::AgentReport::FullSnapshot {
-                    agent_id: cfg.agent_id.clone(), snapshot, batch_id,
+                    agent_id: cfg.agent_id.clone(),
+                    snapshot,
+                    batch_id,
                 }
             }
         } else {
@@ -231,7 +269,7 @@ async fn run_loop(
             Ok(resp) => {
                 supports_traffic = resp.supports_traffic_snapshot;
                 supports_delta = resp.supports_guest_delta;
-                focus=resp.focus_guest.clone();
+                focus = resp.focus_guest.clone();
                 if let Some((batch, inventory, traffic, mapping)) = pending {
                     if resp.persisted {
                         baseline = batch;
@@ -244,7 +282,9 @@ async fn run_loop(
                     metrics_due = Instant::now() + Duration::from_secs(180);
                     last_hash = inventory;
                     last_traffic_hash = traffic;
-                    if !compact && resp.persisted { refresh = Instant::now() + Duration::from_secs(900); }
+                    if !compact && resp.persisted {
+                        refresh = Instant::now() + Duration::from_secs(900);
+                    }
                     tracing::info!("上报完成 compact={compact} persisted={}", resp.persisted);
                 }
                 let interval = resp.collect_interval_secs.clamp(5, 86400);
@@ -261,7 +301,9 @@ async fn run_loop(
             }
             Err(e) => {
                 tracing::warn!("上报失败: {e:#}");
-                if compact { refresh = Instant::now(); }
+                if compact {
+                    refresh = Instant::now();
+                }
                 if let Some((id, _, _, _)) = pending {
                     if !e.is_permanent() {
                         if let Err(err) = outbox::enqueue(&outbox_dir, &id, &body) {
@@ -271,7 +313,9 @@ async fn run_loop(
                 }
             }
         }
-        if once { break; }
+        if once {
+            break;
+        }
         next_heartbeat = Instant::now() + Duration::from_secs(heartbeat_secs);
     }
     Ok(())

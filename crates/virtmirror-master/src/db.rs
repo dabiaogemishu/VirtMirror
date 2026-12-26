@@ -190,22 +190,37 @@ CREATE TABLE IF NOT EXISTS host_traffic (
             [],
         )?;
         let _ = conn.execute("ALTER TABLE findings ADD COLUMN last_hit_at TEXT", []);
-        let _ = conn.execute("ALTER TABLE findings ADD COLUMN sample_hits INTEGER NOT NULL DEFAULT 1", []);
-        let _ = conn.execute("ALTER TABLE findings ADD COLUMN coverage_gap INTEGER NOT NULL DEFAULT 0", []);
-        let _=conn.execute("ALTER TABLE findings ADD COLUMN clear_samples INTEGER NOT NULL DEFAULT 0",[]);
-        let _=conn.execute("ALTER TABLE findings ADD COLUMN clear_since INTEGER",[]);
+        let _ = conn.execute(
+            "ALTER TABLE findings ADD COLUMN sample_hits INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE findings ADD COLUMN coverage_gap INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE findings ADD COLUMN clear_samples INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE findings ADD COLUMN clear_since INTEGER", []);
         crate::ai::migrate_ai(&conn)?;
         crate::ops::migrate(&conn)?;
         let migrated: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key='stable_history_v1')",
-            [], |r| r.get(0))?;
+            [],
+            |r| r.get(0),
+        )?;
         if !migrated {
             let tx = conn.unchecked_transaction()?;
             Self::dedupe_history(&tx)?;
-            tx.execute("INSERT INTO schema_meta(key,value) VALUES('stable_history_v1','1')", [])?;
+            tx.execute(
+                "INSERT INTO schema_meta(key,value) VALUES('stable_history_v1','1')",
+                [],
+            )?;
             tx.commit()?;
         }
-        conn.execute_batch("
+        conn.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS collection_health(
                 agent_id TEXT PRIMARY KEY, observed INTEGER NOT NULL,
                 total INTEGER NOT NULL, truncated INTEGER NOT NULL,
@@ -220,7 +235,8 @@ CREATE TABLE IF NOT EXISTS host_traffic (
             CREATE INDEX IF NOT EXISTS idx_batches_age ON ingest_batches(persisted_at);
             CREATE INDEX IF NOT EXISTS idx_ip_search ON ip_observations(ip,last_seen);
             CREATE INDEX IF NOT EXISTS idx_guest_order ON guests(name,agent_id,guest_id);
-        ")?;
+        ",
+        )?;
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
         Ok(())
     }
@@ -482,62 +498,104 @@ DELETE FROM config_snapshots
         Ok(())
     }
 
-    pub fn ingest_snapshot(&self, agent_id: &str, mut snapshot: HostSnapshot,
-        batch_id: &str, body_hash: &str, compact: bool) -> Result<Option<bool>> {
+    pub fn ingest_snapshot(
+        &self,
+        agent_id: &str,
+        mut snapshot: HostSnapshot,
+        batch_id: &str,
+        body_hash: &str,
+        compact: bool,
+    ) -> Result<Option<bool>> {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
-        let old: Option<String> = tx.query_row(
-            "SELECT collected_at FROM snapshot_clock WHERE agent_id=?1",
-            params![agent_id], |r| r.get(0)).optional()?;
+        let old: Option<String> = tx
+            .query_row(
+                "SELECT collected_at FROM snapshot_clock WHERE agent_id=?1",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         if let Some(value) = old {
-            if snapshot.collected_at <= chrono::DateTime::parse_from_rfc3339(&value)?.with_timezone(&Utc) {
+            if snapshot.collected_at
+                <= chrono::DateTime::parse_from_rfc3339(&value)?.with_timezone(&Utc)
+            {
                 return Ok(Some(false));
             }
         }
         let prev = Self::previous_guests(&tx, agent_id)?;
         // Do not treat a missing collector as a trustworthy empty inventory.
         if prev.iter().any(|g| match g.kind {
-            virtmirror_common::GuestKind::IncusLxc | virtmirror_common::GuestKind::IncusVmNat
-                | virtmirror_common::GuestKind::IncusVmOther => !snapshot.has_incus,
+            virtmirror_common::GuestKind::IncusLxc
+            | virtmirror_common::GuestKind::IncusVmNat
+            | virtmirror_common::GuestKind::IncusVmOther => !snapshot.has_incus,
             virtmirror_common::GuestKind::QemuLibvirt => !snapshot.has_libvirt,
             _ => false,
         }) {
             snapshot.inventory_complete = false;
         }
-        if snapshot.guests.iter().any(|g| g.capability.as_str() != "collected") {
+        if snapshot
+            .guests
+            .iter()
+            .any(|g| g.capability.as_str() != "collected")
+        {
             snapshot.inventory_complete = false;
         }
         if let Some(base) = snapshot.traffic.base_batch.take() {
-            if !compact { return Ok(None); }
-            let raw:Option<String>=tx.query_row(
-                "SELECT snapshot_json FROM host_traffic JOIN vm_base ON agent=agent_id
-                    WHERE agent_id=?1 AND batch=?2",params![agent_id,base],|r|r.get(0)).optional()?;
-            let Some(raw)=raw else {return Ok(None);};
-            let prior:virtmirror_common::TrafficReport=serde_json::from_str(&raw)?;
-            let mut changed=BTreeMap::new();
-            for row in std::mem::take(&mut snapshot.traffic.guests) {
-                if changed.insert(row.guest_id.clone(),row).is_some() {return Ok(None);}
+            if !compact {
+                return Ok(None);
             }
-            let observed=snapshot.traffic.collected_at;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT snapshot_json FROM host_traffic JOIN vm_base ON agent=agent_id
+                    WHERE agent_id=?1 AND batch=?2",
+                    params![agent_id, base],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            let prior: virtmirror_common::TrafficReport = serde_json::from_str(&raw)?;
+            let mut changed = BTreeMap::new();
+            for row in std::mem::take(&mut snapshot.traffic.guests) {
+                if changed.insert(row.guest_id.clone(), row).is_some() {
+                    return Ok(None);
+                }
+            }
+            let observed = snapshot.traffic.collected_at;
             for mut row in prior.guests {
-                if let Some(new)=changed.remove(&row.guest_id) {row=new;}
-                else {
+                if let Some(new) = changed.remove(&row.guest_id) {
+                    row = new;
+                } else {
                     for ip in row.source_ips.iter_mut().chain(row.dest_ips.iter_mut()) {
-                        ip.first_seen=observed; ip.last_seen=observed;
+                        ip.first_seen = observed;
+                        ip.last_seen = observed;
                     }
-                    for f in &mut row.flows {f.first_seen=observed;f.last_seen=observed;}
+                    for f in &mut row.flows {
+                        f.first_seen = observed;
+                        f.last_seen = observed;
+                    }
                 }
                 snapshot.traffic.guests.push(row);
             }
-            if !changed.is_empty(){return Ok(None);}
+            if !changed.is_empty() {
+                return Ok(None);
+            }
         }
         if compact {
-            let ids: std::collections::BTreeSet<_> = snapshot.traffic.guests.iter()
-                .map(|g| g.guest_id.as_str()).collect();
-            if !snapshot.guests.is_empty() || !snapshot.inventory_complete
-                || !snapshot.inventory_errors.is_empty() || ids.len() != prev.len()
+            let ids: std::collections::BTreeSet<_> = snapshot
+                .traffic
+                .guests
+                .iter()
+                .map(|g| g.guest_id.as_str())
+                .collect();
+            if !snapshot.guests.is_empty()
+                || !snapshot.inventory_complete
+                || !snapshot.inventory_errors.is_empty()
+                || ids.len() != prev.len()
                 || ids.len() != snapshot.traffic.guests.len()
-                || prev.iter().any(|g| !ids.contains(g.id.as_str())) {
+                || prev.iter().any(|g| !ids.contains(g.id.as_str()))
+            {
                 return Ok(None);
             }
             snapshot.guests.clone_from(&prev);
@@ -546,18 +604,31 @@ DELETE FROM config_snapshots
             }
         }
         let (mut findings, changes) = crate::review::review_snapshot(&prev, &snapshot);
-        crate::ops::observe(&tx,agent_id,&snapshot,&mut findings,compact)?;
+        crate::ops::observe(&tx, agent_id, &snapshot, &mut findings, compact)?;
         Self::apply_snapshot(&tx, agent_id, &snapshot, &findings, &changes, compact)?;
         let rows = &snapshot.traffic.guests;
-        tx.execute("INSERT OR REPLACE INTO collection_health
+        tx.execute(
+            "INSERT OR REPLACE INTO collection_health
             (agent_id,observed,total,truncated,inventory_ok,errors) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![agent_id, rows.iter().filter(|g| g.traffic_capability == "collected").count() as i64,
+            params![
+                agent_id,
+                rows.iter()
+                    .filter(|g| g.traffic_capability == "collected")
+                    .count() as i64,
                 snapshot.guests.len() as i64,
                 rows.iter().filter(|g| g.truncated).count() as i64,
-                snapshot.inventory_complete, snapshot.inventory_errors.len() as i64])?;
-        tx.execute("INSERT OR REPLACE INTO vm_base VALUES(?1,?2)",params![agent_id,batch_id])?;
-        tx.execute("INSERT OR REPLACE INTO snapshot_clock(agent_id,collected_at) VALUES(?1,?2)",
-            params![agent_id, snapshot.collected_at.to_rfc3339()])?;
+                snapshot.inventory_complete,
+                snapshot.inventory_errors.len() as i64
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO vm_base VALUES(?1,?2)",
+            params![agent_id, batch_id],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO snapshot_clock(agent_id,collected_at) VALUES(?1,?2)",
+            params![agent_id, snapshot.collected_at.to_rfc3339()],
+        )?;
         tx.execute("INSERT INTO ingest_batches(batch_id,agent_id,body_hash,persisted_at) VALUES(?1,?2,?3,?4)",
             params![batch_id, agent_id, body_hash, Utc::now().to_rfc3339()])?;
         tx.commit()?;
@@ -707,13 +778,16 @@ DELETE FROM config_snapshots
                     stmt.execute(refs.as_slice())?;
                 }
             }
-
         }
 
         // Keep unchanged open findings in place. Resolve only those no longer observed.
         // The numeric actual value is a sample, not the identity of a traffic incident.
         let discriminator = |rule: &str, actual: String| {
-            if rule.starts_with("traffic.") { String::new() } else { actual }
+            if rule.starts_with("traffic.") {
+                String::new()
+            } else {
+                actual
+            }
         };
         let sample_time = snapshot.collected_at.to_rfc3339();
         let mut open_ids: BTreeMap<(String, String, String), i64> = BTreeMap::new();
@@ -742,12 +816,21 @@ DELETE FROM config_snapshots
             let key = (
                 f.guest_id.clone().unwrap_or_default(),
                 f.rule_key.clone(),
-                discriminator(&f.rule_key, f.actual.clone().unwrap_or_else(|| f.title.clone())),
+                discriminator(
+                    &f.rule_key,
+                    f.actual.clone().unwrap_or_else(|| f.title.clone()),
+                ),
             );
             if let Some(id) = open_ids.remove(&key) {
-                if matches!(f.severity,virtmirror_common::Severity::High|virtmirror_common::Severity::Critical)
-                    && tx.query_row("SELECT severity='info' FROM findings WHERE id=?1",[id],|r|r.get::<_,bool>(0))? {
-                    crate::ops::notify(tx,agent_id,f)?;
+                if matches!(
+                    f.severity,
+                    virtmirror_common::Severity::High | virtmirror_common::Severity::Critical
+                ) && tx.query_row(
+                    "SELECT severity='info' FROM findings WHERE id=?1",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    crate::ops::notify(tx, agent_id, f)?;
                 }
                 tx.execute(
                     "UPDATE findings SET guest_name=?1, rule_version=?2, severity=?3, title=?4, detail=?5,
@@ -767,7 +850,7 @@ DELETE FROM config_snapshots
                     ],
                 )?;
             } else {
-                crate::ops::notify(tx,agent_id,f)?;
+                crate::ops::notify(tx, agent_id, f)?;
                 tx.execute(
                     "INSERT INTO findings(agent_id, guest_id, guest_name, rule_key, rule_version, severity, title, detail, expected, actual, detected_at, category, evidence_json, review_status)
                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'pending')",
@@ -796,17 +879,22 @@ DELETE FROM config_snapshots
                 false
             } else if rule.starts_with("window.") {
                 traffic.is_some_and(|t| match rule.as_str() {
-                    "window.cpu"=>t.usage.cpu_percent.is_some(),
-                    "window.tx"=>t.usage.tx_mbps.is_some(),
-                    "window.pps"=>t.usage.tx_pps.is_some(),
-                    _=>t.traffic_capability=="collected" && !t.truncated,
+                    "window.cpu" => t.usage.cpu_percent.is_some(),
+                    "window.tx" => t.usage.tx_mbps.is_some(),
+                    "window.pps" => t.usage.tx_pps.is_some(),
+                    _ => t.traffic_capability == "collected" && !t.truncated,
                 })
             } else if rule.starts_with("traffic.") {
-                snapshot.traffic.conntrack_available && !snapshot.traffic.truncated
+                snapshot.traffic.conntrack_available
+                    && !snapshot.traffic.truncated
                     && traffic.is_some_and(|t| !t.truncated && t.traffic_capability == "collected")
             } else if rule.starts_with("process.") {
                 if gid.is_empty() {
-                    snapshot.traffic.host_process_note.as_deref().is_some_and(|v| !v.starts_with("partial:"))
+                    snapshot
+                        .traffic
+                        .host_process_note
+                        .as_deref()
+                        .is_some_and(|v| !v.starts_with("partial:"))
                 } else {
                     traffic.is_some_and(|t| t.process_capability == "collected")
                 }
@@ -819,12 +907,21 @@ DELETE FROM config_snapshots
                 tx.execute("UPDATE findings SET coverage_gap=1,clear_samples=0,clear_since=NULL WHERE id=?1 AND coverage_gap=0", params![id])?;
                 continue;
             }
-            if rule.starts_with("traffic.") || rule.starts_with("process.") || rule.starts_with("window.") {
-                let ts=snapshot.collected_at.timestamp();
-                tx.execute("UPDATE findings SET clear_since=coalesce(clear_since,?2),
-                    clear_samples=clear_samples+1,coverage_gap=0 WHERE id=?1",params![id,ts])?;
-                tx.execute("UPDATE findings SET resolved_at=?2 WHERE id=?1 AND clear_samples>=3
-                    AND clear_since<=?3",params![id,sample_time,ts-600])?;
+            if rule.starts_with("traffic.")
+                || rule.starts_with("process.")
+                || rule.starts_with("window.")
+            {
+                let ts = snapshot.collected_at.timestamp();
+                tx.execute(
+                    "UPDATE findings SET clear_since=coalesce(clear_since,?2),
+                    clear_samples=clear_samples+1,coverage_gap=0 WHERE id=?1",
+                    params![id, ts],
+                )?;
+                tx.execute(
+                    "UPDATE findings SET resolved_at=?2 WHERE id=?1 AND clear_samples>=3
+                    AND clear_since<=?3",
+                    params![id, sample_time, ts - 600],
+                )?;
                 continue;
             }
             tx.execute(
@@ -833,8 +930,11 @@ DELETE FROM config_snapshots
             )?;
         }
 
-
-        let observed = snapshot.traffic.collected_at.unwrap_or(snapshot.collected_at).to_rfc3339();
+        let observed = snapshot
+            .traffic
+            .collected_at
+            .unwrap_or(snapshot.collected_at)
+            .to_rfc3339();
         Self::persist_traffic_tx(tx, agent_id, snapshot, &observed)?;
 
         for c in changes {
@@ -923,12 +1023,18 @@ DELETE FROM config_snapshots
     }
 
     pub fn list_guests(&self, agent_id: Option<&str>) -> Result<Vec<serde_json::Value>> {
-        self.guest_page(agent_id,"","",0,-1)
+        self.guest_page(agent_id, "", "", 0, -1)
     }
 
-    pub fn guest_page(&self,agent_id:Option<&str>,search:&str,kind:&str,offset:u32,limit:i64)
-        ->Result<Vec<serde_json::Value>> {
-        let conn=self.conn.lock().unwrap();
+    pub fn guest_page(
+        &self,
+        agent_id: Option<&str>,
+        search: &str,
+        kind: &str,
+        offset: u32,
+        limit: i64,
+    ) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
         let sql="SELECT g.agent_id,g.guest_id,g.name,g.project,g.kind,g.status,g.autostart,g.config_hash,
             g.capability,g.capability_note,g.record_json,g.last_seen_at,a.hostname
             FROM guests g JOIN agents a ON a.id=g.agent_id WHERE g.deleted_at IS NULL AND a.revoked_at IS NULL
@@ -957,7 +1063,7 @@ DELETE FROM config_snapshots
             }))
         };
         let mut out = Vec::new();
-        for row in stmt.query_map(params![agent_id,kind,search,limit,offset],map_row)? {
+        for row in stmt.query_map(params![agent_id, kind, search, limit, offset], map_row)? {
             out.push(row?);
         }
         Ok(out)
@@ -1089,9 +1195,15 @@ DELETE FROM config_snapshots
         let cutoff = (Utc::now() - Duration::days(retention_days)).to_rfc3339();
         let conn = self.conn.lock().unwrap();
         crate::ops::prune(&conn)?;
-        if std::env::var("VM_TRIM_ARCHIVE").as_deref()==Ok("1") {
-            conn.execute("DELETE FROM changes WHERE detected_at < ?1",params![cutoff])?;
-            conn.execute("DELETE FROM ai_reviews WHERE created_at < ?1",params![cutoff])?;
+        if std::env::var("VM_TRIM_ARCHIVE").as_deref() == Ok("1") {
+            conn.execute(
+                "DELETE FROM changes WHERE detected_at < ?1",
+                params![cutoff],
+            )?;
+            conn.execute(
+                "DELETE FROM ai_reviews WHERE created_at < ?1",
+                params![cutoff],
+            )?;
         }
         let mut n = 0u64;
         n += conn.execute(
@@ -1110,7 +1222,10 @@ DELETE FROM config_snapshots
             "DELETE FROM ip_observations WHERE last_seen < ?1",
             params![ip_cut],
         )? as u64;
-        n += conn.execute("DELETE FROM ingest_batches WHERE persisted_at < ?1", params![cutoff])? as u64;
+        n += conn.execute(
+            "DELETE FROM ingest_batches WHERE persisted_at < ?1",
+            params![cutoff],
+        )? as u64;
         Ok(n)
     }
 
@@ -1133,18 +1248,24 @@ DELETE FROM config_snapshots
                  ON CONFLICT(agent_id, guest_id) DO UPDATE SET snapshot_json=excluded.snapshot_json, updated_at=excluded.updated_at",
                 params![agent_id, g.guest_id, rec, now],
             )?;
-            for (dir,ips) in [("source",&g.source_ips),("dest",&g.dest_ips)] {
+            for (dir, ips) in [("source", &g.source_ips), ("dest", &g.dest_ips)] {
                 if !ips.is_empty() {
-                    merge_ips(tx,agent_id,&g.guest_id,dir,ips,now)?;
-                    prune_ips(tx,agent_id,&g.guest_id,dir)?;
+                    merge_ips(tx, agent_id, &g.guest_id, dir, ips, now)?;
+                    prune_ips(tx, agent_id, &g.guest_id, dir)?;
                 }
             }
         }
         Ok(())
     }
 
-    pub fn list_traffic(&self, agent: Option<&str>, search: &str, ip: Option<String>,
-        limit: u32, offset: u32) -> Result<Vec<serde_json::Value>> {
+    pub fn list_traffic(
+        &self,
+        agent: Option<&str>,
+        search: &str,
+        ip: Option<String>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
         // Historical IP results may refer to archived instances. Keep them separate
         // from the live view and do not infer port ownership from summary counts.
@@ -1166,27 +1287,37 @@ DELETE FROM config_snapshots
              ORDER BY g.name,g.agent_id,g.guest_id LIMIT ?4 OFFSET ?5"
         };
         let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(params![ip,agent,search,limit,offset], |r| {
+        let rows = stmt.query_map(params![ip, agent, search, limit, offset], |r| {
             let mut row = serde_json::json!({
                 "agent_id": r.get::<_,String>(0)?, "guest_id": r.get::<_,String>(1)?,
                 "name": r.get::<_,String>(2)?, "kind": r.get::<_,String>(3)?,
                 "hostname": r.get::<_,String>(4)?, "updated_at": r.get::<_,String>(5)?,
             });
             if ip.is_some() {
-                row["direction"] = r.get::<_,String>(6)?.into();
-                row["first_seen"] = r.get::<_,String>(7)?.into();
-                row["hits"] = r.get::<_,i64>(8)?.into();
-                row["archived"] = (r.get::<_,Option<String>>(9)?.is_some()
-                    || r.get::<_,Option<String>>(10)?.is_some()).into();
+                row["direction"] = r.get::<_, String>(6)?.into();
+                row["first_seen"] = r.get::<_, String>(7)?.into();
+                row["hits"] = r.get::<_, i64>(8)?.into();
+                row["archived"] = (r.get::<_, Option<String>>(9)?.is_some()
+                    || r.get::<_, Option<String>>(10)?.is_some())
+                .into();
             } else {
                 let raw: String = r.get(6)?;
                 let t: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
                 let mut summary = serde_json::Map::new();
-                for key in ["usage","connection_total","traffic_capability","traffic_note","truncated",
-                            "rx_bytes","tx_bytes","process_capability","process_note"] {
+                for key in [
+                    "usage",
+                    "connection_total",
+                    "traffic_capability",
+                    "traffic_note",
+                    "truncated",
+                    "rx_bytes",
+                    "tx_bytes",
+                    "process_capability",
+                    "process_note",
+                ] {
                     summary.insert(key.to_owned(), t[key].clone());
                 }
-                for key in ["source_ips","dest_ips"] {
+                for key in ["source_ips", "dest_ips"] {
                     let ips = t[key].as_array();
                     summary.insert(format!("{key}_count"), ips.map_or(0, Vec::len).into());
                     summary.insert(format!("{key}_top"), t[key][0]["ip"].clone());
@@ -1291,13 +1422,19 @@ DELETE FROM config_snapshots
         }))
     }
 
-    pub fn review_finding(&self, id: i64, status: &str, note: Option<&str>, actor:&str) -> Result<()> {
+    pub fn review_finding(
+        &self,
+        id: i64,
+        status: &str,
+        note: Option<&str>,
+        actor: &str,
+    ) -> Result<()> {
         let allowed = ["pending", "confirmed", "false_positive", "accepted"];
         if !allowed.contains(&status) {
             anyhow::bail!("无效复核状态");
         }
         let conn = self.conn.lock().unwrap();
-        let tx=conn.unchecked_transaction()?;
+        let tx = conn.unchecked_transaction()?;
         let n = tx.execute(
             "UPDATE findings SET review_status=?1, review_note=?2, reviewed_at=?3 WHERE id=?4",
             params![status, note, Utc::now().to_rfc3339(), id],
@@ -1305,7 +1442,7 @@ DELETE FROM config_snapshots
         if n == 0 {
             anyhow::bail!("发现不存在");
         }
-        crate::ops::log(&tx,actor,status,&id.to_string(),note.unwrap_or(""))?;
+        crate::ops::log(&tx, actor, status, &id.to_string(), note.unwrap_or(""))?;
         tx.commit()?;
         Ok(())
     }
@@ -1556,7 +1693,11 @@ mod tests {
                 .unwrap();
             }
         }
-        db.conn.lock().unwrap().execute("DELETE FROM schema_meta WHERE key='stable_history_v1'", []).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM schema_meta WHERE key='stable_history_v1'", [])
+            .unwrap();
         db.migrate().unwrap();
         let conn = db.conn.lock().unwrap();
         let snaps: i64 = conn
@@ -1636,7 +1777,11 @@ mod tests {
                 .unwrap();
             }
         }
-        db.conn.lock().unwrap().execute("DELETE FROM schema_meta WHERE key='stable_history_v1'", []).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM schema_meta WHERE key='stable_history_v1'", [])
+            .unwrap();
         db.migrate().unwrap();
         let conn = db.conn.lock().unwrap();
         let snaps: i64 = conn
@@ -1719,16 +1864,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("clock.db")).unwrap();
         db.migrate().unwrap();
-        let (id, _) = db.create_agent("node", "1", "amd64", "linux",
-            &AgentCapabilities::default()).unwrap();
+        let (id, _) = db
+            .create_agent("node", "1", "amd64", "linux", &AgentCapabilities::default())
+            .unwrap();
         let current = snap("host", "guest");
         let mut other = current.clone();
-        assert_eq!(db.ingest_snapshot(&id, current, "one", "a", false).unwrap(), Some(true));
+        assert_eq!(
+            db.ingest_snapshot(&id, current, "one", "a", false).unwrap(),
+            Some(true)
+        );
         other.guests.clear();
         other.collected_at -= Duration::seconds(60);
-        assert_eq!(db.ingest_snapshot(&id, other.clone(), "two", "b", false).unwrap(), Some(false));
+        assert_eq!(
+            db.ingest_snapshot(&id, other.clone(), "two", "b", false)
+                .unwrap(),
+            Some(false)
+        );
         other.collected_at += Duration::seconds(120);
-        assert_eq!(db.ingest_snapshot(&id, other, "three", "c", true).unwrap(), None);
+        assert_eq!(
+            db.ingest_snapshot(&id, other, "three", "c", true).unwrap(),
+            None
+        );
         assert_eq!(db.list_guests(Some(&id)).unwrap().len(), 1);
         assert_eq!(db.batch_already_persisted("one", "a").unwrap(), Some(true));
     }
@@ -1745,7 +1901,11 @@ mod tests {
         for value in [Some("401"), Some("512"), None] {
             let tx = conn.unchecked_transaction().unwrap();
             f.actual = value.map(str::to_owned);
-            let findings = if value.is_some() { std::slice::from_ref(&f) } else { &[] };
+            let findings = if value.is_some() {
+                std::slice::from_ref(&f)
+            } else {
+                &[]
+            };
             Db::apply_snapshot(&tx, "agt", &s, findings, &[], false).unwrap();
             tx.commit().unwrap();
         }
@@ -1759,44 +1919,64 @@ mod tests {
 
     #[test]
     fn delta_requires_acknowledged_base_and_keeps_unchanged_guests() {
-        let dir=tempfile::tempdir().unwrap();
-        let db=Db::open(&dir.path().join("delta.db")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("delta.db")).unwrap();
         db.migrate().unwrap();
-        let (id,_)=db.create_agent("abc","1","amd64","linux",&AgentCapabilities::default()).unwrap();
-        let mut s=snap("host","asset");
-        let gid=s.guests[0].id.clone();
+        let (id, _) = db
+            .create_agent("abc", "1", "amd64", "linux", &AgentCapabilities::default())
+            .unwrap();
+        let mut s = snap("host", "asset");
+        let gid = s.guests[0].id.clone();
         s.traffic.guests.push(virtmirror_common::GuestTraffic {
-            guest_id:gid.clone(),traffic_capability:"collected".into(),connection_total:18,
+            guest_id: gid.clone(),
+            traffic_capability: "collected".into(),
+            connection_total: 18,
             ..Default::default()
         });
-        s.inventory_hash=virtmirror_common::stable_inventory_hash(&s);
-        assert_eq!(db.ingest_snapshot(&id,s.clone(),"first","h1",false).unwrap(),Some(true));
-        s.collected_at+=Duration::seconds(120);
+        s.inventory_hash = virtmirror_common::stable_inventory_hash(&s);
+        assert_eq!(
+            db.ingest_snapshot(&id, s.clone(), "first", "h1", false)
+                .unwrap(),
+            Some(true)
+        );
+        s.collected_at += Duration::seconds(120);
         s.guests.clear();
         s.traffic.guests.clear();
-        s.traffic.base_batch=Some("wrong".into());
-        assert_eq!(db.ingest_snapshot(&id,s.clone(),"second","h2",true).unwrap(),None);
-        s.traffic.base_batch=Some("first".into());
-        assert_eq!(db.ingest_snapshot(&id,s,"second","h2",true).unwrap(),Some(true));
-        assert_eq!(db.guest_detail(&id,&gid).unwrap().unwrap()["traffic"]["connection_total"],18);
+        s.traffic.base_batch = Some("wrong".into());
+        assert_eq!(
+            db.ingest_snapshot(&id, s.clone(), "second", "h2", true)
+                .unwrap(),
+            None
+        );
+        s.traffic.base_batch = Some("first".into());
+        assert_eq!(
+            db.ingest_snapshot(&id, s, "second", "h2", true).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            db.guest_detail(&id, &gid).unwrap().unwrap()["traffic"]["connection_total"],
+            18
+        );
     }
 
     #[test]
     fn repeated_hits_in_one_period_do_not_create_persistent_load() {
-        let dir=tempfile::tempdir().unwrap();
-        let db=Db::open(&dir.path().join("windows.db")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("windows.db")).unwrap();
         db.migrate().unwrap();
-        let mut s=snap("host","cfg");
-        let mut row=virtmirror_common::GuestTraffic::default();
-        row.guest_id=s.guests[0].id.clone();
-        row.usage.cpu_percent=Some(250.0);
+        let mut s = snap("host", "cfg");
+        let mut row = virtmirror_common::GuestTraffic::default();
+        row.guest_id = s.guests[0].id.clone();
+        row.usage.cpu_percent = Some(250.0);
         s.traffic.guests.push(row);
-        let conn=db.conn.lock().unwrap();
-        let mut findings=Vec::new();
-        for _ in 0..2 {crate::ops::observe(&conn,"a",&s,&mut findings,false).unwrap();}
+        let conn = db.conn.lock().unwrap();
+        let mut findings = Vec::new();
+        for _ in 0..2 {
+            crate::ops::observe(&conn, "a", &s, &mut findings, false).unwrap();
+        }
         assert!(findings.is_empty());
-        s.collected_at+=Duration::minutes(5);
-        crate::ops::observe(&conn,"a",&s,&mut findings,false).unwrap();
-        assert_eq!(findings[0].rule_key,"window.cpu");
+        s.collected_at += Duration::minutes(5);
+        crate::ops::observe(&conn, "a", &s, &mut findings, false).unwrap();
+        assert_eq!(findings[0].rule_key, "window.cpu");
     }
 }

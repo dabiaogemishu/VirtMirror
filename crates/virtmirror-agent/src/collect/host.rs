@@ -87,10 +87,7 @@ pub fn firewall_rules(fixtures: Option<&Path>) -> Result<Vec<FirewallRuleSummary
         }
         return Ok(vec![]);
     }
-    if let Ok(out) = super::helper("nft")
-        .args(["list", "ruleset"])
-        .output()
-    {
+    if let Ok(out) = super::helper("nft").args(["list", "ruleset"]).output() {
         if out.status.success() {
             return Ok(parse_nft_listing(&String::from_utf8_lossy(&out.stdout)));
         }

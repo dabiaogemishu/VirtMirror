@@ -1,10 +1,10 @@
-mod geo;
-mod ops;
 mod ai;
 mod api;
 mod auth;
 mod config;
 mod db;
+mod geo;
+mod ops;
 mod review;
 
 use anyhow::Result;
@@ -116,7 +116,7 @@ async fn main() -> Result<()> {
         cfg: Arc::new(cfg.clone()),
     };
 
-    tokio::spawn(ops::worker(state.db.clone(),cfg.heartbeat_interval_secs));
+    tokio::spawn(ops::worker(state.db.clone(), cfg.heartbeat_interval_secs));
     let maintenance = state.db.clone();
     let retention = cfg.retention_days;
     tokio::spawn(async move {
@@ -127,7 +127,8 @@ async fn main() -> Result<()> {
                 let result = db.compact_history(retention);
                 db.release_memory();
                 result
-            }).await;
+            })
+            .await;
             if !matches!(result, Ok(Ok(_))) {
                 tracing::warn!("历史维护失败: {result:?}");
             }

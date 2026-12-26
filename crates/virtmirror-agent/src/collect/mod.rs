@@ -1,8 +1,8 @@
-mod host;
-mod metrics;
 mod dedicated;
+mod host;
 mod incus;
 mod libvirt;
+mod metrics;
 pub(crate) mod processes;
 mod qemu;
 mod traffic;
@@ -82,7 +82,9 @@ pub fn collect_host(fixtures: Option<&Path>) -> Result<HostSnapshot> {
 
     let dedicated = if fixtures.is_none() {
         dedicated::enumerate(&mut guests, &mut inventory_errors)
-    } else { Default::default() };
+    } else {
+        Default::default()
+    };
     // Standalone QEMU processes not managed by libvirt
     match qemu::collect_standalone(fixtures, &dedicated) {
         Ok(list) => guests.extend(list),
@@ -90,14 +92,20 @@ pub fn collect_host(fixtures: Option<&Path>) -> Result<HostSnapshot> {
     }
 
     let mut identities = std::collections::BTreeSet::new();
-    let duplicates: std::collections::BTreeSet<_> = guests.iter()
-        .filter(|g| !identities.insert(g.id.clone())).map(|g| g.id.clone()).collect();
+    let duplicates: std::collections::BTreeSet<_> = guests
+        .iter()
+        .filter(|g| !identities.insert(g.id.clone()))
+        .map(|g| g.id.clone())
+        .collect();
     if !duplicates.is_empty() {
-        inventory_errors.push(format!("实例身份冲突，已跳过 {} 个重复 ID", duplicates.len()));
+        inventory_errors.push(format!(
+            "实例身份冲突，已跳过 {} 个重复 ID",
+            duplicates.len()
+        ));
         guests.retain(|g| !duplicates.contains(&g.id));
     }
-    inventory_complete &= inventory_errors.is_empty()
-        && guests.iter().all(|g| g.capability.as_str() == "collected");
+    inventory_complete &=
+        inventory_errors.is_empty() && guests.iter().all(|g| g.capability.as_str() == "collected");
     let listening_ports = host::listening_ports().unwrap_or_else(|e| {
         inventory_errors.push(format!("ports: {e:#}"));
         Vec::new()

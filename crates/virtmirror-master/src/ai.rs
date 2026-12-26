@@ -394,36 +394,52 @@ impl Db {
         finding_ids: Option<&[i64]>,
     ) -> Result<serde_json::Value> {
         let conn = self.conn.lock().unwrap();
-        let mut items=Vec::new();
-        let mut collect=|sql:&str,args:&[&dyn rusqlite::ToSql]| -> Result<()> {
-            let mut stmt=conn.prepare(sql)?;
-            let rows=stmt.query_map(args,|r|Ok(serde_json::json!({
-                "rule":r.get::<_,String>(0)?,"severity":r.get::<_,String>(1)?,
-                "title":r.get::<_,String>(2)?,"samples":r.get::<_,i64>(3)?,
-                "gap":r.get::<_,bool>(4)?,"review":r.get::<_,Option<String>>(5)?,
-                "numeric_value":r.get::<_,Option<String>>(6)?.and_then(|s|s.parse::<u64>().ok())
-            })))?;
-            for v in rows {items.push(v?);}
-            Ok(())
-        };
-        let base="SELECT rule_key,severity,title,sample_hits,coverage_gap,review_status,actual FROM findings";
-        match scope {
-            "guest"|"agent"=>{
-                let id=agent_id.ok_or_else(||anyhow!("缺少宿主机"))?;
-                let target=if scope=="guest"{Some(guest_id.ok_or_else(||anyhow!("缺少实例"))?)}else{None};
-                collect(&format!("{base} WHERE agent_id=?1 AND (?2 IS NULL OR guest_id=?2)
-                    AND resolved_at IS NULL ORDER BY id DESC LIMIT 32"), &[&id,&target])?;
+        let mut items = Vec::new();
+        {
+            let mut collect = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<()> {
+                let mut stmt = conn.prepare(sql)?;
+                let rows=stmt.query_map(args,|r|Ok(serde_json::json!({
+                    "rule":r.get::<_,String>(0)?,"severity":r.get::<_,String>(1)?,
+                    "title":r.get::<_,String>(2)?,"samples":r.get::<_,i64>(3)?,
+                    "gap":r.get::<_,bool>(4)?,"review":r.get::<_,Option<String>>(5)?,
+                    "numeric_value":r.get::<_,Option<String>>(6)?.and_then(|s|s.parse::<u64>().ok())
+                })))?;
+                for v in rows {
+                    items.push(v?);
+                }
+                Ok(())
+            };
+            let base="SELECT rule_key,severity,title,sample_hits,coverage_gap,review_status,actual FROM findings";
+            match scope {
+                "guest" | "agent" => {
+                    let id = agent_id.ok_or_else(|| anyhow!("缺少宿主机"))?;
+                    let target = if scope == "guest" {
+                        Some(guest_id.ok_or_else(|| anyhow!("缺少实例"))?)
+                    } else {
+                        None
+                    };
+                    collect(
+                        &format!(
+                            "{base} WHERE agent_id=?1 AND (?2 IS NULL OR guest_id=?2)
+                        AND resolved_at IS NULL ORDER BY id DESC LIMIT 32"
+                        ),
+                        &[&id, &target],
+                    )?;
+                }
+                "findings" => {
+                    let ids = finding_ids.ok_or_else(|| anyhow!("缺少事件"))?;
+                    anyhow::ensure!(ids.len() <= 32, "单次最多 32 条");
+                    for id in ids {
+                        collect(&format!("{base} WHERE id=?1"), &[id])?;
+                    }
+                }
+                _ => return Err(anyhow!("审查范围无效")),
             }
-            "findings"=>{
-                let ids=finding_ids.ok_or_else(||anyhow!("缺少事件"))?;
-                anyhow::ensure!(ids.len()<=32,"单次最多 32 条");
-                for id in ids {collect(&format!("{base} WHERE id=?1"),&[id])?;}
-            }
-            _=>return Err(anyhow!("审查范围无效"))
         }
-        drop(collect);
-        Ok(serde_json::json!({"scope":scope,"findings":items,"limit":32,
-            "note":"仅规则摘要，不包含原始配置、命令行、地址和人工备注。没有命中不代表覆盖完整。"}))
+        Ok(
+            serde_json::json!({"scope":scope,"findings":items,"limit":32,
+            "note":"仅规则摘要，不包含原始配置、命令行、地址和人工备注。没有命中不代表覆盖完整。"}),
+        )
     }
 }
 
@@ -544,9 +560,11 @@ pub async fn run_deep_review(
         req.guest_id.as_deref(),
         req.finding_ids.as_deref(),
     )?;
-    if let Some(digest)=req.digest.as_ref() {
-        anyhow::ensure!(*digest==virtmirror_common::sha256_hex(evidence.to_string().as_bytes()),
-            "证据已变化，请重新预览");
+    if let Some(digest) = req.digest.as_ref() {
+        anyhow::ensure!(
+            *digest == virtmirror_common::sha256_hex(evidence.to_string().as_bytes()),
+            "证据已变化，请重新预览"
+        );
     }
     let target = match req.scope.as_str() {
         "guest" => format!(

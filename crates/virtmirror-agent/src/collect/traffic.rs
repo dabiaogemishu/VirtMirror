@@ -14,7 +14,9 @@ const MAX_IPS_PER_DIR: usize = 50;
 pub fn collect_traffic(guests: &mut [GuestRecord], fixtures: Option<&Path>) -> TrafficReport {
     enrich_guest_addresses(guests, fixtures);
     enrich_nic_counters(guests, fixtures);
-    if fixtures.is_none() { super::metrics::rates(guests); }
+    if fixtures.is_none() {
+        super::metrics::rates(guests);
+    }
 
     let now = Utc::now();
     let (lines, source, limitation) = read_conntrack(fixtures);
@@ -23,7 +25,9 @@ pub fn collect_traffic(guests: &mut [GuestRecord], fixtures: Option<&Path>) -> T
 
     let mut ip_owner: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, g) in guests.iter().enumerate() {
-        if g.id.starts_with("dedicated:") { continue; }
+        if g.id.starts_with("dedicated:") {
+            continue;
+        }
         for ip in guest_ips(g) {
             ip_owner.entry(ip).or_default().push(idx);
         }
@@ -37,7 +41,9 @@ pub fn collect_traffic(guests: &mut [GuestRecord], fixtures: Option<&Path>) -> T
     }
     let mut conflicts = vec![false; guests.len()];
     for ids in ip_owner.values().filter(|v| v.len() > 1) {
-        for &idx in ids { conflicts[idx] = true; }
+        for &idx in ids {
+            conflicts[idx] = true;
+        }
     }
     let mut per: Vec<GuestAccum> = guests.iter().map(|_| GuestAccum::default()).collect();
 
@@ -46,12 +52,10 @@ pub fn collect_traffic(guests: &mut [GuestRecord], fixtures: Option<&Path>) -> T
             if let Some(parsed) = parse_conntrack_line(line) {
                 let owners = match_owners(&parsed, &ip_owner);
                 for idx in owners {
-                    if conflicts[idx] { continue; }
-                    per[idx].add(
-                        &parsed,
-                        guests[idx].id.as_str(),
-                        &local_sets[idx],
-                    );
+                    if conflicts[idx] {
+                        continue;
+                    }
+                    per[idx].add(&parsed, guests[idx].id.as_str(), &local_sets[idx]);
                 }
             }
         }
@@ -84,8 +88,8 @@ pub fn collect_traffic(guests: &mut [GuestRecord], fixtures: Option<&Path>) -> T
             guest_name: g.name.clone(),
             rx_bytes: g.rx_bytes,
             tx_bytes: g.tx_bytes,
-            syn_in:per[idx].syn_in,
-            syn_out:per[idx].syn_out,
+            syn_in: per[idx].syn_in,
+            syn_out: per[idx].syn_out,
             connection_total: finished.total,
             tcp: finished.tcp,
             udp: finished.udp,
@@ -185,9 +189,16 @@ pub fn ip_scope(ip: &str) -> String {
 
 fn match_owners(parsed: &ParsedCt, ip_owner: &HashMap<String, Vec<usize>>) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
-    for ip in [&parsed.orig_src, &parsed.orig_dst, &parsed.reply_src, &parsed.reply_dst] {
+    for ip in [
+        &parsed.orig_src,
+        &parsed.orig_dst,
+        &parsed.reply_src,
+        &parsed.reply_dst,
+    ] {
         if let Some(ids) = ip_owner.get(ip) {
-            if let [idx] = ids.as_slice() { out.insert(*idx); }
+            if let [idx] = ids.as_slice() {
+                out.insert(*idx);
+            }
         }
     }
     out
@@ -195,8 +206,8 @@ fn match_owners(parsed: &ParsedCt, ip_owner: &HashMap<String, Vec<usize>>) -> BT
 
 #[derive(Default)]
 struct GuestAccum {
-    syn_in:u32,
-    syn_out:u32,
+    syn_in: u32,
+    syn_out: u32,
     total: u32,
     tcp: u32,
     udp: u32,
@@ -278,7 +289,11 @@ impl GuestAccum {
             return;
         }
         if parsed.state.contains("SYN") {
-            if direction=="inbound" {self.syn_in+=1;} else {self.syn_out+=1;}
+            if direction == "inbound" {
+                self.syn_in += 1;
+            } else {
+                self.syn_out += 1;
+            }
         }
         if direction == "inbound" {
             *self.src.entry(remote_ip.clone()).or_insert(0) += 1;
@@ -287,10 +302,14 @@ impl GuestAccum {
         }
         let translated = if direction == "inbound" && parsed.orig_dst != local_ip {
             Some((parsed.orig_dst.clone(), parsed.orig_dport))
-        } else if direction == "outbound" && !parsed.reply_dst.is_empty()
-            && (parsed.reply_dst != local_ip || parsed.reply_dport != local_port) {
+        } else if direction == "outbound"
+            && !parsed.reply_dst.is_empty()
+            && (parsed.reply_dst != local_ip || parsed.reply_dport != local_port)
+        {
             Some((parsed.reply_dst.clone(), parsed.reply_dport))
-        } else { None };
+        } else {
+            None
+        };
         let key = format!(
             "{translated:?}|{local_ip}|{direction}|{}|{remote_ip}|{local_port}|{remote_port}|{}",
             parsed.protocol, parsed.state
@@ -323,17 +342,30 @@ impl GuestAccum {
         // Rank references, cloning only the retained sample. Keep some room
         // for low-volume mail/SSH observations amongst busy HTTPS traffic.
         let mut ranked: Vec<_> = self.flows.values().collect();
-        ranked.sort_unstable_by(|a,b| b.count.cmp(&a.count)
-            .then(a.remote_ip.cmp(&b.remote_ip)).then(a.local_port.cmp(&b.local_port)));
+        ranked.sort_unstable_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then(a.remote_ip.cmp(&b.remote_ip))
+                .then(a.local_port.cmp(&b.local_port))
+        });
         let mut priority = BTreeSet::new();
-        for (i,flow) in ranked.iter().enumerate() {
-            if flow.direction=="outbound" && matches!(flow.remote_port,22|25|465|587|3333|4444|14444) {
+        for (i, flow) in ranked.iter().enumerate() {
+            if flow.direction == "outbound"
+                && matches!(flow.remote_port, 22 | 25 | 465 | 587 | 3333 | 4444 | 14444)
+            {
                 priority.insert(i);
-                if priority.len()>=12 {break;}
+                if priority.len() >= 12 {
+                    break;
+                }
             }
         }
-        let mut flows:Vec<_>=priority.iter().copied().chain((0..ranked.len()).filter(|i|!priority.contains(i)))
-            .take(MAX_FLOWS_PER_GUEST).map(|i|(*ranked[i]).clone()).collect();
+        let mut flows: Vec<_> = priority
+            .iter()
+            .copied()
+            .chain((0..ranked.len()).filter(|i| !priority.contains(i)))
+            .take(MAX_FLOWS_PER_GUEST)
+            .map(|i| (*ranked[i]).clone())
+            .collect();
         let truncated = ranked.len() > MAX_FLOWS_PER_GUEST
             || self.src.len() > MAX_IPS_PER_DIR
             || self.dst.len() > MAX_IPS_PER_DIR;
@@ -495,7 +527,10 @@ fn read_conntrack(fixtures: Option<&Path>) -> (Vec<String>, Option<String>, Opti
     for bin in ["conntrack", "/usr/sbin/conntrack", "/sbin/conntrack"] {
         use std::process::Stdio;
         if let Ok(mut child) = super::helper(bin)
-            .arg("-L").stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+            .arg("-L")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
         {
             let lines = child.stdout.take().map(read_lines);
             let capped = matches!(&lines, Some(Ok(v)) if v.len() >= MAX_CONNTRACK_LINES);
@@ -520,7 +555,10 @@ fn read_conntrack(fixtures: Option<&Path>) -> (Vec<String>, Option<String>, Opti
 
 fn read_lines(input: impl std::io::Read) -> std::io::Result<Vec<String>> {
     use std::io::BufRead;
-    std::io::BufReader::new(input).lines().take(MAX_CONNTRACK_LINES).collect()
+    std::io::BufReader::new(input)
+        .lines()
+        .take(MAX_CONNTRACK_LINES)
+        .collect()
 }
 
 fn cap_lines(text: &str) -> Vec<String> {
@@ -587,8 +625,12 @@ fn load_mac_ip_map(fixtures: Option<&Path>) -> HashMap<String, Vec<String>> {
         for line in text.lines() {
             let cols: Vec<_> = line.split_whitespace().collect();
             if cols.len() >= 3 && cols[1].contains(':') {
-                let Ok(expiry) = cols[0].parse::<i64>() else { continue; };
-                if fixtures.is_none() && expiry != 0 && expiry < Utc::now().timestamp() { continue; }
+                let Ok(expiry) = cols[0].parse::<i64>() else {
+                    continue;
+                };
+                if fixtures.is_none() && expiry != 0 && expiry < Utc::now().timestamp() {
+                    continue;
+                }
                 if let Some(ip) = normalize_ip(cols[2]) {
                     map.entry(cols[1].to_ascii_lowercase())
                         .or_default()
@@ -660,10 +702,15 @@ fn enrich_nic_counters(guests: &mut [GuestRecord], fixtures: Option<&Path>) {
         for nic in &g.nics {
             if let Some(ifname) = find_iface_for_guest(g, nic) {
                 if let (Some(r), Some(t)) = iface_bytes(&ifname) {
-                    for (idx, key) in ["tx_packets","rx_packets"].iter().enumerate() {
-                        if let Some(n) = std::fs::read_to_string(format!("/sys/class/net/{ifname}/statistics/{key}"))
-                            .ok().and_then(|s| s.trim().parse::<u64>().ok()) {
-                            g.usage.packets[idx] = Some(g.usage.packets[idx].unwrap_or(0).saturating_add(n));
+                    for (idx, key) in ["tx_packets", "rx_packets"].iter().enumerate() {
+                        if let Some(n) = std::fs::read_to_string(format!(
+                            "/sys/class/net/{ifname}/statistics/{key}"
+                        ))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        {
+                            g.usage.packets[idx] =
+                                Some(g.usage.packets[idx].unwrap_or(0).saturating_add(n));
                         }
                     }
                     // Host TAP receive is guest transmit, and vice versa.
@@ -683,11 +730,18 @@ fn enrich_nic_counters(guests: &mut [GuestRecord], fixtures: Option<&Path>) {
 fn find_iface_for_guest(g: &GuestRecord, nic: &virtmirror_common::NicInfo) -> Option<String> {
     use virtmirror_common::GuestKind;
     if !matches!(g.kind, GuestKind::QemuLibvirt | GuestKind::QemuStandalone)
-        || nic.name.is_empty() || nic.name.contains('/') || matches!(nic.name.as_str(), "." | "..")
+        || nic.name.is_empty()
+        || nic.name.contains('/')
+        || matches!(nic.name.as_str(), "." | "..")
     {
         return None;
     }
-    let flags = std::fs::read_to_string(Path::new("/sys/class/net").join(&nic.name).join("tun_flags")).ok()?;
+    let flags = std::fs::read_to_string(
+        Path::new("/sys/class/net")
+            .join(&nic.name)
+            .join("tun_flags"),
+    )
+    .ok()?;
     if u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).ok()? & 2 != 0 {
         return Some(nic.name.clone());
     }
@@ -784,7 +838,10 @@ mod tests {
         assert_eq!(f.flows[0].local_port, 22);
         assert_eq!(f.flows[0].remote_port, 44444);
         assert_eq!(f.flows[0].bytes, Some(30));
-        assert_eq!(f.flows[0].translated,Some(("203.0.113.1".to_owned(),30022)));
+        assert_eq!(
+            f.flows[0].translated,
+            Some(("203.0.113.1".to_owned(), 30022))
+        );
         let owners = HashMap::from([("10.0.0.2".to_owned(), vec![0, 1])]);
         assert!(match_owners(&parsed, &owners).is_empty());
     }
